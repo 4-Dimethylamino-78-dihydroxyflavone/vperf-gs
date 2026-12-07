@@ -1,0 +1,18 @@
+[package]
+name = "vperf-gs"
+version = "0.1.0"
+edition = "2021"
+description = "A COLMAP dataset in, a trained Gaussian splat out: the perf-gs trainer as one command"
+license = "Apache-2.0"
+publish = false
+
+# No dependencies: std only, like vdvlt and vground. COLMAP models and image
+# headers are a few hundred lines of plain reading; the trainer is a separate
+# process.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
