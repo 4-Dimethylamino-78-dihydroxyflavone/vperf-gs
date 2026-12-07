@@ -137,7 +137,9 @@ One machine (RTX 4060 Ti 16 GB, Windows), two datasets, balanced preset unless s
 | 2711x1965 | 25.23 | 179 s | 13.2 GiB |
 | 4067x2947, trainer's own sort buffer | 18.51 | 198 s | 19.0 GiB |
 
-At 2033x1473 the quality preset scored 25.39 (273 s, 11.0 GiB), ultrafast 25.51 (67 s), and a budget of 1,000,000 splats 25.51. The same photos with a dvlt export's poses scored 16.8 to 17.1 at every size, and only 20.6 to 23.9 on the views they trained on: there the poses are the limit, and nothing in this table moves it.
+At 2033x1473 the quality preset scored 25.39 (273 s, 11.0 GiB), ultrafast 25.51 (67 s), and a budget of 1,000,000 splats 25.51.
+
+**Images that do not match their poses.** The same photos from an older dvlt export scored 16.8 to 17.1 at every size, and only 20.6 to 23.9 on the views they trained on. The poses were not the cause: the photos carry an EXIF rotation of 180 degrees, that engine build ignored it, and the export's images were stored 180 degrees from the poses it wrote. With the images turned to match, one run at 1008x756 scored 22.1 (28.4 on the views it trained on). That is a single run on a repaired export, so it is not a fair comparison of the two sources of poses. A dataset like this trains without an error and comes out blurred, and vperf-gs does not detect it.
 
 **Seed points and budget.** 463 photos of 24 MP trained at 756x504 for 3,000 steps, seeded from thinned copies of a 3.9 million point dense cloud (`bench/thin_seed.py`). Stray is the share of the splats more than 100 cloud spacings from the cloud (`bench/floaters.py`):
 
@@ -210,7 +212,7 @@ The rules in [What it decides](#what-it-decides) rest on two datasets. They are 
 What it does not do:
 
 - **It is a driver, not a port.** The trainer is Python and Slang running on Vulkan or Direct3D 12 through SlangPy, and it has to be installed (above). There is no first-run fetch yet. A build with no Python would mean carrying about 1,200 lines of orchestration into Rust and keeping the Slang shaders; that is a decision of its own.
-- **Camera poses are used as given.** The trainer has no pose or lens refinement, and a splat is only as sharp as its poses: see the dvlt row under Benchmarks.
+- **Camera poses are used as given.** The trainer has no pose or lens refinement, so a splat is only as sharp as its poses. Images stored at a different rotation from their poses are not detected either: see [Benchmarks](#benchmarks).
 - **Masks are not used.** A Spirula dataset's `masks/` is reported and left out; the trainer only knows an image's own alpha channel.
 - **Spherical cameras are refused**, and a fisheye loses its outer field of view when undistorted. Spirula Studio trains both as they are.
 - **Linux and macOS are untested.** It builds from the same source and the trainer supports both.
@@ -219,6 +221,7 @@ What it does not do:
 To do:
 
 - **Bake the mip filter.** Fold `filter_3D` into each splat's scales and opacity (the way Mip-Splatting's own fused export does) and write a plain 3DGS PLY, so a viewer that ignores the property draws the splat as it was trained.
+- Warn when a dataset's images do not match its poses, by comparing the colours of its 3D points with the pixels they project to.
 - Check the rules on more datasets, at larger training sizes, and from viewpoints off the camera path.
 - Fetch and set up the trainer on first run.
 
