@@ -17,6 +17,7 @@ mod mem;
 mod plan;
 mod ply;
 mod probe;
+mod reach;
 mod run;
 mod stage;
 mod undistort;
@@ -29,6 +30,9 @@ use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
+
+/// Starts the trainer with its position step scaled (plan::step_scale).
+const TRAIN_SCRIPT: &str = include_str!("train.py");
 
 fn main() -> ExitCode {
     // Started by a drop or a double-click: the window closes when we exit,
@@ -174,7 +178,7 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
     let cloud = match cli.points.as_deref() {
         None => scene.dense.as_ref(),
         Some("sparse") => None,
-        Some("dense") => Some(scene.dense.as_ref().ok_or("--points dense: this dataset has no dense cloud (dense/roma.ply)")?),
+        Some("dense") => Some(scene.dense.as_ref().ok_or("--points dense: this dataset has no dense cloud (a dense/ folder written by Spirula Studio)")?),
         Some(file) => {
             named = ply::open(Path::new(file))?;
             Some(&named)
@@ -336,6 +340,35 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
     if !missing.is_empty() {
         return Err(format!("{} missing; nothing was run", plural(missing.len(), "thing")));
     }
+    // The dataset's depth maps: used when a weight says so and nothing stands in the way.
+    let depth_weight = cli.depth_weight.unwrap_or(plan::DEPTH_WEIGHT);
+    let no_depth = if scene.depths.is_none() {
+        Some("the dataset has no depths/ folder with a map for any of its views")
+    } else if with_colmap {
+        Some("COLMAP's undistorter does not take depth maps through the lens (--undistort opencv does, for the lenses it knows)")
+    } else if !eng.home.as_deref().is_some_and(engine::has_depth_loss) {
+        Some("this trainer has no depth loss; perf-gs-depth.patch, which comes with vperf-gs, adds it (see the README)")
+    } else {
+        None
+    };
+    let depth: Option<(f64, PathBuf, usize)> = match (depth_weight > 0.0, no_depth, &scene.depths) {
+        (true, None, Some((dir, maps))) => {
+            say!("depth    weight {depth_weight}: {maps} of {views} views have a depth map");
+            Some((depth_weight, dir.clone(), *maps))
+        }
+        (true, Some(why), _) if cli.depth_weight.is_some() => return Err(format!("--depth-weight: {why}; nothing was run")),
+        (true, Some(why), Some(_)) => {
+            say!("note     the depth maps are not used: {why}");
+            None
+        }
+        (false, _, Some((_, maps))) => {
+            say!("depth    {maps} depth maps in the dataset, not used: --depth-weight 0");
+            None
+        }
+        _ => None,
+    };
+    // Our own remap takes the maps through the lens with the images; without one they are read where they are.
+    let depth_dir = depth.as_ref().map(|(_, dir, _)| if own.is_some() { stage.join("depths") } else { dir.clone() });
     if cli.plan {
         return Ok(());
     }
@@ -373,7 +406,8 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         // The script and its job stay beside the run, so the command in run.txt can be repeated.
         let (script, job) = (out.join("undistort.py"), out.join("undistort.json"));
         std::fs::write(&script, undistort::SCRIPT).map_err(|e| format!("cannot write {}: {e}", script.display()))?;
-        undistort::write_job(&scene, cameras, &stage.join("images"), &job)?;
+        let maps = depth.as_ref().zip(depth_dir.as_deref()).map(|((_, from, _), to)| (from.as_path(), to));
+        undistort::write_job(&scene, cameras, &stage.join("images"), maps, &job)?;
         runner.stage("undistorting the images", python, &[os(&script), os(&job)], &out, &engine::python_env(eng.home.as_deref()))?;
         let with = seeded(stage::write_model(&scene, &stage, Some(cameras), seed)?);
         // Read back what was staged: every image is there and is the size its camera says.
@@ -422,9 +456,43 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         (divisor, train)
     };
 
-    let mut a = vec![
-        os("-m"),
-        os("trainer.frontend.app"),
+    // How far the trainer moves a splat in a step, which it sets from the
+    // camera path alone. Read from what was staged: the cameras as they will
+    // be trained and the points the splats start from.
+    let step = match cli.step_scale {
+        Some(x) => {
+            say!("step     x{x}, as asked");
+            runner.note(&format!("
+[step]
+position step x{x}, as asked"));
+            x
+        }
+        None => match reach::measure(&stage.join("sparse").join("0"))? {
+            Some(r) => {
+                let (x, across) = (plan::step_scale(r.extent, r.distance), r.extent / r.distance);
+                if x < 1.0 {
+                    say!("step     x{x:.2}: the camera path is {across:.1} viewing distances across, and the trainer sizes its steps for {}", plan::STEP_PATH_RATIO);
+                } else {
+                    say!("step     the trainer's own: the camera path is {across:.1} viewing distances across");
+                }
+                runner.note(&format!("
+[step]
+position step x{x:.2}: camera path radius {:.3}, viewing distance {:.3}", r.extent, r.distance));
+                x
+            }
+            None => 1.0,
+        },
+    };
+    // The trainer has no flag for it, so it is started through a script that
+    // sets it. Like the remapper, the script stays beside the run.
+    let mut a = if step == 1.0 {
+        vec![os("-m"), os("trainer.frontend.app")]
+    } else {
+        let script = out.join("train.py");
+        std::fs::write(&script, TRAIN_SCRIPT).map_err(|e| format!("cannot write {}: {e}", script.display()))?;
+        vec![os(&script), os(format!("{step:.3}"))]
+    };
+    a.extend([
         os("--scene"),
         os(&stage),
         os("--no-viewer"),
@@ -435,7 +503,7 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         os(preset),
         os("--downsample"),
         os(engine_divisor.to_string()),
-    ];
+    ]);
     match cli.holdout {
         // The trainer's own default keeps every 8th view out; a receptor trains on what it is given.
         0 => a.extend([os("--eval"), os("0")]),
@@ -450,6 +518,12 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
     }
     if let Some(b) = &cli.backend {
         a.extend([os("--backend"), os(b)]);
+    }
+    if let (Some((weight, _, maps)), Some(dir)) = (&depth, &depth_dir) {
+        a.extend([os("--depth-weight"), os(weight.to_string()), os("--depth-dir"), os(dir)]);
+        runner.note(&format!("
+[depth]
+weight {weight}, {maps} depth maps, read from {}", dir.display()));
     }
     // The trainer's own sort is sized for small images; past it, renders lose splats silently.
     let sort_given = cli.extra.iter().any(|x| x == "--max-sort-pairs" || x.starts_with("--max-sort-pairs="));

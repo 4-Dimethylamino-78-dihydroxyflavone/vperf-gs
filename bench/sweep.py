@@ -9,8 +9,12 @@ reads as it is (images/ + binary PINHOLE sparse/0): a stage kept by
 held out. For each run this records the trainer's time, the memory it took
 (the process's peak commit, the system's lowest free commit, the GPU's peak),
 and the held-out PSNR and SSIM with the splat drawn at full, half and quarter
-size (eval_ply.py). A run whose result.json exists is skipped, so a sweep can
-be stopped and started again.
+size (eval_ply.py). A run whose result.json records a finished training is
+skipped, so a sweep can be stopped and started again.
+
+It guards the rest of the machine: a run starts only with --start-free GiB of
+free commit, and a running step is stopped, and the sweep with it, when free
+commit falls below --floor.
 
 Run it with the trainer's Python. The memory figures are Windows-only.
 """
@@ -99,11 +103,15 @@ class Watch(threading.Thread):
     """Samples memory while a process runs. A venv's python.exe is a launcher
     that starts the real interpreter as a child, so the child is the one whose
     peak is wanted; its handle is held open so the peak can be read after it
-    has gone."""
+    has gone. When the system's free commit falls below `floor` GiB it stops
+    the process: past that point every program on the machine can fail to
+    allocate, not only this one."""
 
-    def __init__(self, pid: int):
+    def __init__(self, pid: int, floor: float):
         super().__init__(daemon=True)
         self.pid = pid
+        self.floor = floor
+        self.stopped_low = False
         self.stop = threading.Event()
         self.handles: dict[int, int] = {}
         self.low_commit = commit_free()
@@ -115,6 +123,9 @@ class Watch(threading.Thread):
             free = commit_free()
             if free is not None and (self.low_commit is None or free < self.low_commit):
                 self.low_commit = free
+            if free is not None and free < self.floor and not self.stopped_low:
+                self.stopped_low = True
+                subprocess.run(["taskkill", "/PID", str(self.pid), "/T", "/F"], capture_output=True)
             if WINDOWS and tick < 40:
                 for pid in [self.pid, *children(self.pid)]:
                     if pid not in self.handles:
@@ -139,18 +150,18 @@ class Watch(threading.Thread):
         return max(peaks) if peaks else None
 
 
-def run_watched(command: list[str], cwd: Path, env: dict, log: Path) -> dict:
+def run_watched(command: list[str], cwd: Path, env: dict, log: Path, floor: float) -> dict:
     before_commit, before_gpu = commit_free(), gpu_used()
     started = time.perf_counter()
     with log.open("w", encoding="utf-8") as sink:
         process = subprocess.Popen(command, cwd=cwd, env=env, stdout=sink, stderr=subprocess.STDOUT)
-        watch = Watch(process.pid)
+        watch = Watch(process.pid, floor)
         watch.start()
         code = process.wait()
         watch.stop.set()
         watch.join()
     return {
-        "exit": code, "wall_s": time.perf_counter() - started,
+        "exit": code, "wall_s": time.perf_counter() - started, "stopped_low_commit": watch.stopped_low,
         "commit_free_before_gib": before_commit, "commit_free_lowest_gib": watch.low_commit,
         "gpu_used_before_gib": before_gpu, "gpu_used_peak_gib": watch.high_gpu,
         "process_peak_commit_gib": watch.peak_commit(),
@@ -168,6 +179,12 @@ def main() -> None:
     ap.add_argument("--fit-at", type=int, default=4, help="the divisor the training views are scored at")
     ap.add_argument("--extra", default="", help="more trainer options for every run, as one quoted string")
     ap.add_argument("--tag", default="", help="added to each run's name, to keep runs with --extra apart")
+    ap.add_argument("--start-free", type=float, default=8.0,
+                    help="GiB of free commit a run needs before it starts; with less the sweep stops")
+    ap.add_argument("--floor", type=float, default=2.0,
+                    help="GiB of free commit below which a running step is stopped")
+    ap.add_argument("--entry", type=Path,
+                    help="a script to train with instead of `-m trainer.frontend.app`, taking its arguments")
     cli = ap.parse_args()
 
     scene, out = cli.scene.resolve(), cli.out.resolve()
@@ -183,11 +200,17 @@ def main() -> None:
         label = spec.replace(":", "_").replace("+", "plus") + (f"_{cli.tag}" if cli.tag else "")
         run_dir = out / "outputs" / "train" / label
         result_path = out / f"{label}.json"
-        if result_path.is_file():
+        if result_path.is_file() and json.loads(result_path.read_text(encoding="utf-8"))["train"]["exit"] == 0:
             print(f"[sweep] {spec}: already done", flush=True)
             continue
+        free = commit_free()
+        if free is not None and free < cli.start_free:
+            print(f"[sweep] {spec}: not started, {free:.1f} GiB free to commit and --start-free is "
+                  f"{cli.start_free:.1f}; stopping the sweep", flush=True)
+            sys.exit(2)
 
-        command = [sys.executable, "-m", "trainer.frontend.app", "--scene", str(scene), "--no-viewer",
+        entry = [str(cli.entry.resolve())] if cli.entry else ["-m", "trainer.frontend.app"]
+        command = [sys.executable, *entry, "--scene", str(scene), "--no-viewer",
                    "--save-ply", "--run-name", label, "--preset", preset, "--downsample", str(divisor),
                    "--eval", "1", "--eval-holdout-stride", str(cli.stride), "--final-test-psnr", "--run-report"]
         if max_splats is not None:
@@ -197,7 +220,7 @@ def main() -> None:
         command += shlex.split(cli.extra)
         print(f"[sweep] {spec}: training", flush=True)
         result = {"spec": spec, "extra": cli.extra, "preset": preset, "divisor": divisor, "max_splats": max_splats, "seed": seed,
-                  "train": run_watched(command, out, env, out / f"{label}.train.log")}
+                  "train": run_watched(command, out, env, out / f"{label}.train.log", cli.floor)}
 
         report_path = run_dir / "run_report.json"
         if result["train"]["exit"] == 0 and report_path.is_file():
@@ -221,11 +244,11 @@ def main() -> None:
                 score_path = out / f"{label}.at{at}.json"
                 scored = run_watched([sys.executable, str(HERE / "eval_ply.py"), str(run_dir), str(scene),
                                       "--downsample", str(at), "--stride", str(cli.stride),
-                                      "--out", str(score_path)], out, env, out / f"{label}.at{at}.log")
+                                      "--out", str(score_path)], out, env, out / f"{label}.at{at}.log", cli.floor)
                 if scored["exit"] == 0 and score_path.is_file():
                     score = json.loads(score_path.read_text(encoding="utf-8"))
-                    result["scores"][str(at)] = {k: score[k] for k in
-                                                 ("size", "psnr", "ssim", "sort_overflow", "render_ms")}
+                    result["scores"][str(at)] = {k: score.get(k) for k in
+                                                 ("size", "psnr", "psnr_cc", "ssim", "sort_overflow", "render_ms")}
                 else:
                     result["scores"][str(at)] = {"error": f"exit {scored['exit']}"}
 
@@ -234,23 +257,28 @@ def main() -> None:
             fit_path = out / f"{label}.fit.json"
             fitted = run_watched([sys.executable, str(HERE / "eval_ply.py"), str(run_dir), str(scene),
                                   "--downsample", str(cli.fit_at), "--stride", str(cli.stride), "--offset", str(cli.stride // 2),
-                                  "--out", str(fit_path)], out, env, out / f"{label}.fit.log")
+                                  "--out", str(fit_path)], out, env, out / f"{label}.fit.log", cli.floor)
             if fitted["exit"] == 0 and fit_path.is_file():
-                result["fit_psnr_at4"] = json.loads(fit_path.read_text(encoding="utf-8"))["psnr"]
+                fit = json.loads(fit_path.read_text(encoding="utf-8"))
+                result["fit_psnr_at4"], result["fit_psnr_cc"] = fit["psnr"], fit.get("psnr_cc")
 
         result_path.write_text(json.dumps(result, indent=1), encoding="utf-8")
         train, rep = result["train"], result.get("report")
         if rep:
-            scores = "  ".join(f"@{k} {v['psnr']:.2f}" if "psnr" in v else f"@{k} failed"
+            scores = "  ".join((f"@{k} {v['psnr']:.2f}" + (f" (cc {v['psnr_cc']:.2f})" if v.get("psnr_cc") else ""))
+                               if v.get("psnr") is not None else f"@{k} failed"
                                for k, v in result["scores"].items())
             print(f"[sweep] {spec}: {rep['size'][0]}x{rep['size'][1]}  train {rep['train_wall_s']:.0f} s "
                   f"(wall {train['wall_s']:.0f} s)  {rep['splats']:,} splats  "
                   f"peak commit {train['process_peak_commit_gib'] or 0:.2f} GiB  PSNR {scores}  "
                   f"fit {result.get('fit_psnr_at4') or 0:.2f}", flush=True)
         else:
-            print(f"[sweep] {spec}: FAILED, exit {train['exit']} after {train['wall_s']:.0f} s; "
-                  f"free commit fell to {train['commit_free_lowest_gib'] or 0:.1f} GiB "
+            why = (f"stopped: free commit fell below {cli.floor:.1f} GiB" if train["stopped_low_commit"] else
+                   f"free commit fell to {train['commit_free_lowest_gib'] or 0:.1f} GiB")
+            print(f"[sweep] {spec}: FAILED, exit {train['exit']} after {train['wall_s']:.0f} s; {why} "
                   f"(see {label}.train.log)", flush=True)
+            if train["stopped_low_commit"]:
+                sys.exit(2)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,11 @@ trained at different sizes can be compared on the same pixels.
 with --ply <output>/splat.ply); <scene> is the staged scene it trained on
 (images/ + sparse/0). Run with the trainer's Python, with
 its src folder on PYTHONPATH.
+
+Each view is also scored after a per-channel gain and offset fitted to that
+photo (psnr_cc). A splat trained with per-photo exposure correction is drawn at
+the photos' average exposure, so the plain score charges it for the exposure
+of each held-out photo; the corrected score does not.
 """
 
 import argparse
@@ -26,6 +31,17 @@ from trainer.config.config import AppearanceConfig, RasterConfig
 from trainer.data.colmap import load_colmap, load_colmap_image
 from trainer.data.ply import load_ply
 from trainer.frontend.factory import create_training_device
+
+
+def color_corrected(image: np.ndarray, photo: np.ndarray) -> np.ndarray:
+    """The render with each channel's gain and offset fitted to the photo by least squares."""
+    out = np.empty_like(image)
+    for c in range(3):
+        r, p = image[..., c].ravel(), photo[..., c].ravel()
+        var = r.var()
+        gain = float(((r - r.mean()) * (p - p.mean())).mean() / var) if var > 1e-12 else 1.0
+        out[..., c] = gain * image[..., c] + (p.mean() - gain * r.mean())
+    return np.clip(out, 0.0, 1.0)
 
 
 def main() -> None:
@@ -81,13 +97,15 @@ def main() -> None:
             cli.save.mkdir(parents=True, exist_ok=True)
             Image.fromarray((image * 255.0 + 0.5).astype(np.uint8)).save(cli.save / f"{Path(entry.image_name).stem}.png")
         views.append({"index": index, "name": entry.image_name,
-                      "psnr": psnr(image, photo), "ssim": ssim(image, photo)})
+                      "psnr": psnr(image, photo), "ssim": ssim(image, photo),
+                      "psnr_cc": psnr(color_corrected(image, photo), photo)})
 
     result = {
         "ply": str(ply), "splats": count,
         "downsample": cli.downsample, "size": [width, height],
         "views": len(views), "sort_overflow": overflow,
         "psnr": float(np.mean([v["psnr"] for v in views])),
+        "psnr_cc": float(np.mean([v["psnr_cc"] for v in views])),
         "ssim": float(np.mean([v["ssim"] for v in views])),
         "render_ms": 1000.0 * render_s / max(len(views), 1),
         "per_view": views,
@@ -95,7 +113,8 @@ def main() -> None:
     text = json.dumps(result, indent=1)
     if cli.out:
         cli.out.write_text(text, encoding="utf-8")
-    print(f"[eval] {width}x{height}: {result['psnr']:.3f} dB, SSIM {result['ssim']:.4f}, "
+    print(f"[eval] {width}x{height}: {result['psnr']:.3f} dB ({result['psnr_cc']:.3f} colour-corrected), "
+          f"SSIM {result['ssim']:.4f}, "
           f"{count:,} splats, {overflow} pairs dropped")
 
 

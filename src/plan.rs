@@ -100,6 +100,37 @@ pub fn steps(preset: &str, trained_views: usize) -> Option<u64> {
     (wanted > own).then_some(wanted)
 }
 
+/// How hard a dataset's depth maps pull on the splats when --depth-weight is
+/// not given, where the dataset has them and the trainer has the loss. On a
+/// walk along a wall 3.3 % of the splats floated without the maps, 2.4 % at
+/// 0.5 and 2.2 % at 2, for 0.06 and 0.15 dB of held-out score; around a book
+/// 0.51 % without and 0.23 % at 0.5, the score 0.1 dB up. 0.5 is the weight
+/// that cost nothing measurable on either.
+pub const DEPTH_WEIGHT: f64 = 0.5;
+
+/// How many viewing distances across a camera path's radius may be before
+/// the trainer's position step is cut. The trainer moves a splat's centre by
+/// a share of that radius each step, which fits cameras circling an object:
+/// three such sets measured 1.4 to 1.7 here. A walk along a wall measured 5.2,
+/// and there 16 % of the splats ended in space the cameras had seen through.
+/// With the step at a third it was 3.8 %, at a tenth 1.9 %, and the held-out
+/// score did not move. The circling sets scored the same at a third.
+pub const STEP_PATH_RATIO: f64 = 1.5;
+
+/// The smallest the step is cut to: the smallest that was measured.
+pub const STEP_SCALE_FLOOR: f64 = 0.1;
+
+/// What the trainer's position step is multiplied by, for cameras that range
+/// over `extent` (the trainer's own figure) and stand `distance` from what
+/// they see: the step a path of STEP_PATH_RATIO distances would have had.
+/// Never above 1, since nothing was measured that says a small step is a loss.
+pub fn step_scale(extent: f64, distance: f64) -> f64 {
+    if !(extent > 0.0 && distance > 0.0) {
+        return 1.0;
+    }
+    (STEP_PATH_RATIO * distance / extent).clamp(STEP_SCALE_FLOOR, 1.0)
+}
+
 /// The share of a preset's splat budget a dense seed is thinned to. Held-out
 /// PSNR was level from 81,000 to 2,600,000 seed points on a 463-view set and
 /// from 25,000 to 404,000 on a 55-view one; what a larger seed costs is time
@@ -185,6 +216,18 @@ mod tests {
         assert_eq!(steps("balanced", 405), Some(405 * STEPS_A_VIEW));
         assert_eq!(steps("balanced", 5000), Some(STEPS_CAP));
         assert_eq!(steps("quality+", 405), None);
+    }
+
+    #[test]
+    fn a_long_path_gets_a_smaller_step_and_a_circling_one_is_left_alone() {
+        // The measured sets: path radius and viewing distance.
+        assert_eq!(step_scale(1.325, 0.967), 1.0, "55 views around a book");
+        assert_eq!(step_scale(1.104, 0.755), 1.0, "463 views around an object");
+        assert!((step_scale(1.134, 0.219) - 0.29).abs() < 0.005, "307 views along a wall");
+        assert_eq!(step_scale(100.0, 1.0), STEP_SCALE_FLOOR);
+        // Nothing to go by: the trainer's own.
+        assert_eq!(step_scale(0.0, 1.0), 1.0);
+        assert_eq!(step_scale(1.0, f64::NAN), 1.0);
     }
 
     #[test]

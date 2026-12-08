@@ -34,11 +34,16 @@ fn numbers(v: &[f64]) -> String {
 }
 
 /// The job the script reads: where the images are and go, each camera's lens
-/// in OpenCV's terms and its pinhole, and each view's camera.
-pub fn write_job(scene: &Scene, cameras: &[(Camera, Camera)], out_images: &Path, job: &Path) -> Result<(), String> {
+/// in OpenCV's terms and its pinhole, and each view's camera. `depths` is the
+/// folder of depth maps to take through the same lenses, and where they go.
+pub fn write_job(scene: &Scene, cameras: &[(Camera, Camera)], out_images: &Path, depths: Option<(&Path, &Path)>, job: &Path) -> Result<(), String> {
     let mut o = String::from("{\n");
     o.push_str(&format!("  \"images\": {},\n", string(&scene.image_dir.to_string_lossy())));
     o.push_str(&format!("  \"out\": {},\n", string(&out_images.to_string_lossy())));
+    if let Some((from, to)) = depths {
+        o.push_str(&format!("  \"depths\": {},\n", string(&from.to_string_lossy())));
+        o.push_str(&format!("  \"depths_out\": {},\n", string(&to.to_string_lossy())));
+    }
     o.push_str("  \"cameras\": [\n");
     let rows: Vec<String> = cameras
         .iter()

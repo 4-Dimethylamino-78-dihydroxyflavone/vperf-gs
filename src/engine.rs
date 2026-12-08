@@ -58,6 +58,12 @@ fn venv_python(dir: &Path) -> PathBuf {
     }
 }
 
+/// Whether this checkout of the trainer has the depth loss (--depth-weight,
+/// --depth-dir), which the published perf-gs does not: it is a fork's addition.
+pub fn has_depth_loss(home: &Path) -> bool {
+    home.join("src").join("trainer").join("data").join("depth.py").is_file()
+}
+
 /// What the trainer needs in its environment whichever way it is started.
 pub fn python_env(home: Option<&Path>) -> Vec<(&'static str, OsString)> {
     let mut v: Vec<(&'static str, OsString)> = vec![

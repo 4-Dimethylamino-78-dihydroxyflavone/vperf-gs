@@ -28,6 +28,12 @@ OPTIONS
                           (default 0: every view trains)
       --undistort <how>   opencv or colmap, for a lens with distortion (default: opencv,
                           run in the trainer's Python; colmap where the lens needs it)
+      --step-scale <x>    multiply the trainer's position step by x; 1 leaves it alone
+                          (default: cut when the camera path is long next to the
+                          distance to what the cameras see)
+      --depth-weight <w>  how hard the dataset's depth maps (depths/, one a view) pull on
+                          the splats, 0 for not at all (default 0.5, where the dataset
+                          has maps and the trainer has the depth loss)
       --images <dir>      the image folder, when it is not beside the model
       --backend <name>    vulkan or d3d12 (default vulkan)
       --check             inspect the dataset, report, run nothing (needs no trainer)
@@ -64,6 +70,10 @@ pub struct Cli {
     pub holdout: u32,
     /// None is our own remap where the lens allows it.
     pub undistort: Option<String>,
+    /// None is plan::step_scale's reading of the staged scene.
+    pub step_scale: Option<f64>,
+    /// None is plan::DEPTH_WEIGHT.
+    pub depth_weight: Option<f64>,
     pub images: Option<String>,
     pub backend: Option<String>,
     pub check: bool,
@@ -130,6 +140,14 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             "--points" => c.points = Some(value(&mut it)?),
             "--seed-points" => c.seed_points = Some(whole("--seed-points", &value(&mut it)?)?),
             "--undistort" => c.undistort = Some(one_of("--undistort", value(&mut it)?, &["opencv", "colmap"])?),
+            "--step-scale" => {
+                let v = value(&mut it)?;
+                c.step_scale = Some(v.parse().ok().filter(|x: &f64| x.is_finite() && *x > 0.0).ok_or_else(|| format!("--step-scale must be a number above 0, got: {v}"))?);
+            }
+            "--depth-weight" => {
+                let v = value(&mut it)?;
+                c.depth_weight = Some(v.parse().ok().filter(|x: &f64| x.is_finite() && *x >= 0.0).ok_or_else(|| format!("--depth-weight must be a number, 0 or above, got: {v}"))?);
+            }
             "--images" => c.images = Some(value(&mut it)?),
             "--backend" => c.backend = Some(one_of("--backend", value(&mut it)?, &BACKENDS)?),
             "--json" => c.json = Some(value(&mut it)?),
@@ -197,5 +215,10 @@ mod tests {
         assert!(p("a b c").unwrap_err().contains("one dataset"));
         assert!(p("a b -o c").unwrap_err().contains("twice"));
         assert!(p("a --holdout 1").is_err());
+        assert!(p("a --step-scale 0").unwrap_err().contains("above 0"));
+        assert_eq!(p("a --step-scale=0.25").unwrap().step_scale, Some(0.25));
+        assert!(p("a --depth-weight -1").unwrap_err().contains("0 or above"));
+        assert_eq!(p("a --depth-weight 0.05").unwrap().depth_weight, Some(0.05));
+        assert_eq!(p("a").unwrap().depth_weight, None);
     }
 }

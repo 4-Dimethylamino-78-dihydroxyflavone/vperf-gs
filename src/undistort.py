@@ -7,6 +7,12 @@ The job file names the image folder, the output folder, each camera's lens
 camera. JPEGs are decoded at a half, quarter or eighth where the output is
 that much smaller, which is most of why this is quick. Needs only OpenCV and
 NumPy, which the trainer already has.
+
+Where the job names a folder of depth maps, each view's map (its image's name
+with .png) goes through the same lens, to the same pinhole at the map's own
+resolution or the image's, whichever is smaller. A depth takes the nearest
+value where a photo is blended: a blend across an edge is a depth nothing is
+at, and 0 means no value.
 """
 
 import json
@@ -23,20 +29,43 @@ cameras = {c["id"]: c for c in job["cameras"]}
 maps, lock = {}, threading.Lock()
 
 
-def remap_tables(camera, width, height):
-    """Where each output pixel comes from in a source of this size."""
-    key = (camera["id"], width, height)
+def remap_tables(camera, width, height, size=None, kind=cv2.CV_16SC2):
+    """Where each output pixel comes from in a source of this size. `size` is the output's,
+    when it is not the camera's own: the same pinhole at another resolution."""
+    size = tuple(size or camera["size"])
+    key = (camera["id"], width, height, size, kind)
     with lock:
         if key not in maps:
             sx, sy = width / camera["width"], height / camera["height"]
             fx, fy, cx, cy = camera["k"]
             # COLMAP puts a pixel's centre at +0.5, OpenCV at +0.
             source = np.array([[fx * sx, 0, cx * sx - 0.5], [0, fy * sy, cy * sy - 0.5], [0, 0, 1]])
+            kx, ky = size[0] / camera["size"][0], size[1] / camera["size"][1]
             fx, fy, cx, cy = camera["new_k"]
-            pinhole = np.array([[fx, 0, cx - 0.5], [0, fy, cy - 0.5], [0, 0, 1]])
-            maps[key] = cv2.initUndistortRectifyMap(source, np.array(camera["dist"]), None, pinhole,
-                                                    tuple(camera["size"]), cv2.CV_16SC2)
+            pinhole = np.array([[fx * kx, 0, cx * kx - 0.5], [0, fy * ky, cy * ky - 0.5], [0, 0, 1]])
+            maps[key] = cv2.initUndistortRectifyMap(source, np.array(camera["dist"]), None, pinhole, size, kind)
         return maps[key]
+
+
+def depth(name, camera):
+    """The view's depth map through its lens, where the dataset has one."""
+    stem = os.path.splitext(os.path.basename(name))[0] + ".png"
+    source = os.path.join(job["depths"], stem)
+    if not os.path.isfile(source):
+        return
+    values = cv2.imdecode(np.fromfile(source, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+    if values is None or values.ndim != 2:
+        raise OSError(f"cannot read {source} as a one-channel depth map")
+    out_w, out_h = camera["size"]
+    keep = min(1.0, values.shape[1] / out_w, values.shape[0] / out_h)
+    size = (max(1, round(out_w * keep)), max(1, round(out_h * keep)))
+    # Float tables: the packed ones keep a pixel's whole part, which for the nearest value is half a pixel off.
+    table = remap_tables(camera, values.shape[1], values.shape[0], size, cv2.CV_32FC1)
+    flat = cv2.remap(values, table[0], table[1], cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT)
+    ok, encoded = cv2.imencode(".png", flat)
+    if not ok:
+        raise OSError(f"cannot encode the depth map of {name}")
+    encoded.tofile(os.path.join(job["depths_out"], stem))
 
 
 def one(entry):
@@ -66,10 +95,14 @@ def one(entry):
     if not ok:
         raise OSError(f"cannot encode {name}")
     encoded.tofile(target)
+    if "depths" in job:
+        depth(name, camera)
     return name
 
 
 images = job["views"]
+if "depths" in job:
+    os.makedirs(job["depths_out"], exist_ok=True)
 done = 0
 with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
     for _ in pool.map(one, images):

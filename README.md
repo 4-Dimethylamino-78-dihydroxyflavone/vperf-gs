@@ -26,7 +26,7 @@ Any folder with a COLMAP model in it. The model is looked for in `sparse/0`, `co
 | Written by | Layout | Model | Cameras |
 |---|---|---|---|
 | dvlt (`-f colmap`) | `<out>/colmap/sparse/0` + `<out>/colmap/images` | text, no 2D points | one PINHOLE per image |
-| Spirula Studio (`spirula sfm auto`, or the dataset screen) | `<ws>/sparse/0` + `<ws>/images`, and `<ws>/dense/roma.ply` once densified | binary | one OPENCV by default; fisheye and spherical possible |
+| Spirula Studio (`spirula sfm auto`, or the dataset screen) | `<ws>/sparse/0` + `<ws>/images`, and a dense cloud in `<ws>/dense/` once densified (`roma.ply`, or the latest finished `<date>_<time>_<preset>.ply`) | binary | one OPENCV by default; fisheye and spherical possible |
 | COLMAP, and its `image_undistorter` | `sparse/0` or `sparse` + `images` | either | any of COLMAP's 18 |
 
 ## What it corrects
@@ -48,9 +48,10 @@ It also checks before anything is started, and says what is wrong in one line ea
 2. Decides the image size, the splat budget, the seed points and the step count, and where the output goes.
 3. Finds the trainer, and COLMAP when a lens needs it, and names anything missing before running.
 4. Compares the memory the system can still hand out with what the run is likely to take.
-5. Stages the scene in `<output>/stage`: the registered images, hard-linked (copied across volumes) or undistorted at the training size, and a binary `sparse/0` whose cameras are all PINHOLE. The dataset itself is never written to.
-6. Runs the trainer as its own process, printing the command and writing it to `run.txt` with the plan, its exit code and time.
-7. Moves the splat to `<output>/splat.ply` and the trainer's own files to `<output>/train`, and removes the stage.
+5. Stages the scene in `<output>/stage`: the registered images, hard-linked (copied across volumes) or undistorted at the training size, a binary `sparse/0` whose cameras are all PINHOLE, and the dataset's depth maps taken through the same lens when they are used. The dataset itself is never written to.
+6. Measures the staged scene and sets how far the trainer may move a splat in a step ([below](#what-it-decides)).
+7. Runs the trainer as its own process, printing the command and writing it to `run.txt` with the plan, its exit code and time.
+8. Moves the splat to `<output>/splat.ply` and the trainer's own files to `<output>/train`, and removes the stage.
 
 ## What it decides
 
@@ -63,6 +64,8 @@ Each rule is a named constant in `src/plan.rs` with the measurement behind it, a
 | Splat budget | With a dense seed, the seed's own count, so the trainer can add splats only where it has pruned. Otherwise the preset's | Splats the trainer adds are where the stray ones come from: 3 to 4 % of the splats far from any surface with no room to grow, 9 to 12 % with any | `--max-splats` |
 | Steps | 30 for each view trained on, when that is more than the preset's 3,000 (at most 30,000) | 405 views at 3,000 steps scored 22.5 dB; at 12,000, 24.4 dB | `--iters` |
 | Sort buffer | 16 splat-tile pairs a pixel, when that is more than the trainer's own | The peak measured was 12 a pixel | `-- --max-sort-pairs N` |
+| Depth maps | Used at a weight of 0.5, when the dataset has them (`depths/`) and the trainer has the depth loss | Floating splats fell from 3.3 % to 2.4 % on a walk along a wall and from 0.51 % to 0.23 % around a book, the held-out score level on both; a step takes about a tenth longer | `--depth-weight` |
+| Position step | The trainer's own while the camera path's radius is within 1.5 times the distance from the cameras to what they see; past that, cut in proportion, to a tenth at most | The trainer sizes the step from the path alone. On a walk along a wall the path was 5.2 distances across and 16 % of the splats ended in mid-air; 3.8 % with the step at a third | `--step-scale` |
 
 Then it is made to fit. If the run would take more than 85 % of the memory that is free, it gives things up in the order the benchmarks found them cheap: image size down to a 960 px long side, then the splat budget down to 1,000,000, then image size again. What it gave up is one line in the plan:
 
@@ -74,12 +77,19 @@ Then it is made to fit. If the run would take more than 85 % of the memory that 
 
 A lens with more than half a pixel of distortion is remapped to a pinhole before training. For the lens models OpenCV shares with COLMAP (SIMPLE_RADIAL, RADIAL, OPENCV, FULL_OPENCV) this is done by a short script (`src/undistort.py`, written beside the run) in the trainer's own Python, which already has OpenCV: each JPEG is decoded at the half, quarter or eighth the training needs and remapped on every core. 463 views of 24 MP take about 30 s at an eighth of their size; COLMAP's undistorter, which decodes and resamples every image at full size, took 77 s for 55 views of 12 MP. The pinhole is the widest view through the same optical centre that needs no pixel from outside the photo, and the model's 2D points are moved with it. Fisheye and the other models go to COLMAP's `image_undistorter` (`--undistort colmap` forces it).
 
+### Depth maps
+
+A Spirula Studio dataset carries a depth map for each view in `depths/`, made by a single-image depth network: right up to a scale and a shift of its own. They join the training at `--depth-weight` (0.5 unless given; 0 leaves them out). The trainer renders each splat's depth beside its colour and is charged for one minus the correlation between that render and the view's map, over the pixels that have both; a correlation needs no scale or shift fitted. The maps go through the lens with the photos, taking the nearest value so an edge stays an edge and a hole a hole, and are kept at their own resolution: 268 of them took 0.19 GiB on the GPU.
+
+The loss is not in the published perf-gs. `perf-gs-depth.patch`, which comes with vperf-gs, adds it to commit `87f287f` (see [Where it looks for things](#where-it-looks-for-things)); vperf-gs looks for `src/trainer/data/depth.py` in the checkout, and without it trains as before and says in one line that the maps were not used. The same line appears with `--undistort colmap`, since COLMAP's undistorter does not remap the maps. What the maps bought is in [Benchmarks](#benchmarks).
+
 ## Output
 
 ```
 <output>/splat.ply    the trained splat (3DGS PLY with one more property, see below)
 <output>/run.txt      the plan and every command that ran, its environment, exit code and time
 <output>/undistort.py, undistort.json    the remap that ran, when the lens needed one
+<output>/train.py     what started the trainer, when its position step was cut
 <output>/train/       the trainer's config.json, log.jsonl, densify_log.jsonl, errors.log
                       and test_psnr.json when --holdout was given
 ```
@@ -92,12 +102,12 @@ An output folder that already holds a splat is never overwritten. One left by a 
 
 ```jsonc
 {
-  "tool": "vperf-gs", "version": "0.1.0",
+  "tool": "vperf-gs", "version": "0.2.0",
   "dataset": "...", "kind": "dvlt",           // dvlt | spirula | colmap
   "model_dir": "...", "format": "text", "image_dir": "...",
   "views": 56, "images_found": 56, "cameras": 56,
   "camera_models": {"PINHOLE": 56}, "points": 311170,
-  "dense_points": null,                       // points in dense/roma.ply, when there is one
+  "dense_points": null,                       // points in the dataset's dense cloud, when there is one
   "seed_cloud": null, "seed_points": 311170,  // the cloud the splats start from, when not the model's own
   "size": [4032, 3024],
   "lens": "pinhole",                          // pinhole | negligible | distorted | fisheye | spherical
@@ -167,9 +177,34 @@ The score does not move. What moves is the stray share, and only on whether the 
 | 12,000 | 24.38 | 25.51 | 84 s |
 | quality+, until it converged | 24.53 | 25.74 | 220 s |
 
-What these do not show: a third dataset, larger training sizes on the 463-view set, more steps than 12,000, or how any of it looks from a viewpoint off the camera path, which is where stray splats are seen and held-out PSNR is blind.
+**Splats in mid-air.** Held-out views sit on the camera path, where a splat hanging in front of a surface is hidden by it, so PSNR does not see them. `bench/freespace.py` does: it draws a dense cloud of the scene into a depth map for 48 of the views, and counts a splat as floating when it sits more than a tenth of the depth in front of the surface in at least two views and a quarter of those that see it. 307 photos taken walking along a low wall, 756x504, 1,000,000 seed points with a budget to match, 8,040 steps:
 
-To run them: `bench/sweep.py` trains one staged scene (`--keep-stage`) at several settings and records time, memory and the scores; `bench/eval_ply.py` scores one splat; `bench/thin_seed.py` and `bench/floaters.py` are above. All four run in the trainer's Python and take their paths as arguments.
+| Position step | Floating | Held-out PSNR |
+|---|---|---|
+| The trainer's own | 16.4 % | 21.12 |
+| x0.33 | 3.8 % | 21.23 |
+| x0.1 | 1.9 % | 21.20 |
+| x0.29, as vperf-gs sets it for this path | 3.4 % | 21.21 |
+
+The trainer moves a splat by a share of the camera path's radius each step, and this path is 5.2 times as long as the cameras stand from the wall. Spirula Studio, which sizes the step from the distance to the camera, left 0.2 to 0.35 % floating on the same photos. What did not move the share: opacity and scale regularizers (16.4 %), the trainer's per-image exposure model (15.5 %), its L2 loss term (14.1 %). Sets taken around an object, where the path is 1.4 to 1.7 distances across, were level at a third of the step: 24.18 and 24.05 on the 463-view set, 25.89 and 25.98 on the 55-view one.
+
+**Depth maps.** The same set and settings, with the dataset's depth maps at three weights:
+
+| `--depth-weight` | Floating | Of the opacity | Held-out PSNR |
+|---|---|---|---|
+| 0 | 3.29 % | 1.54 % | 21.27 |
+| 0.5 | 2.43 % | 1.18 % | 21.21 |
+| 2 | 2.18 % | 1.19 % | 21.12 |
+
+A quarter to a third fewer, and then it levels off, far from Spirula Studio's 0.2 to 0.35 %. The render agreed with the maps at a correlation of 0.93 to 0.99 a view with the floating splats in it. The 244 photos around a book, at 2016x1512: 0.51 % floating and 28.69 dB without the maps, 0.23 % and 28.79 dB at 0.5. A step took 106.5 ms with the maps against 97.2 ms without, measured stage by stage with the same other work on the GPU: a tenth more.
+
+Tried and taken out again: the same idea over 32 and 64 pixel patches, each charged for what a scale and shift fitted in it leave, so that a speck would be most of its patch. It did no better on either set (2.5 % on the walk at the weight that held the score, 0.39 % around the book). Not measured: a weight under 0.5.
+
+244 photos around a book, 1008x756: seeded from the model's 115,498 points with the preset's budget, 2.46 % of the splats floated; from 1,300,000 points of its dense cloud with a budget to match, 0.59 %. Spirula Studio's splat of the same set, trained for 30,000 steps from the same cloud with its depth supervision on, had 0.01 %.
+
+What these do not show: larger training sizes on the 463-view set, more steps than 12,000, or a walk-along set other than the one above.
+
+To run them: `bench/sweep.py` trains one staged scene (`--keep-stage`) at several settings and records time, memory and the scores, and stops a run that takes the system's free memory under 2 GiB; `bench/eval_ply.py` scores one splat; `bench/thin_seed.py`, `bench/floaters.py` and `bench/freespace.py` are above. All five run in the trainer's Python and take their paths as arguments.
 
 ## Where it looks for things
 
@@ -184,11 +219,15 @@ In this order: a path you gave (flag, then environment variable), beside `vperf-
 Setting up the trainer once:
 
 ```
-git clone --depth 1 https://github.com/electronicarts/perf-gs
+git clone https://github.com/electronicarts/perf-gs
 cd perf-gs
+git checkout 87f287f
+git apply <path to>\perf-gs-depth.patch          (optional: the depth loss, and Direct3D 12 below)
 python -m venv .venv
 .venv\Scripts\python -m pip install -e .        (Linux, macOS: .venv/bin/python)
 ```
+
+`perf-gs-depth.patch` is in the release zip and in `patches/` of the source. It is a change to perf-gs, which is Electronic Arts' and under its own licence (BSD 3-Clause, `LICENSE` in that checkout); the patch is offered under the same terms. Besides the depth loss it corrects one thing in the trainer: on Direct3D 12 it chose 64-bit atomic counters whenever the device listed them, but they compile only at Shader Model 6.6, which Windows 10 reaches through an SDK that Direct3D loads only from the drive Python is on (and with Developer Mode on). With Python on `C:` and the trainer on `D:`, `--backend d3d12` failed in the shader compiler; patched, it falls back to the 32-bit counters the trainer already has. Vulkan, the default, was never affected.
 
 ## Conventions
 
@@ -205,14 +244,16 @@ Early. What has been run, on one Windows machine with an RTX 4060 Ti:
 - a 55-view Spirula dataset with an OPENCV camera, undistorted both ways and trained from its sparse points and from its dense cloud;
 - a 463-view and a 307-view Spirula dataset of 24 MP photos from several cameras, undistorted here and trained from their dense clouds;
 - the benchmarks above;
+- the depth loss on a 307-view and a 244-view Spirula dataset on Vulkan, and a 2,000-step run of the second at 1008x756 on Direct3D 12 with the 32-bit counters (27.96 dB held out and 0.32 % floating, against 28.10 dB and 0.42 % for the same run on Vulkan);
 - `--holdout`, `--check`, `--plan`, `--json`, and options passed through after `--`.
 
-The rules in [What it decides](#what-it-decides) rest on two datasets. They are where the evidence points, not settled.
+The rules in [What it decides](#what-it-decides) rest on two to four datasets each. They are where the evidence points, not settled.
 
 What it does not do:
 
 - **It is a driver, not a port.** The trainer is Python and Slang running on Vulkan or Direct3D 12 through SlangPy, and it has to be installed (above). There is no first-run fetch yet. A build with no Python would mean carrying about 1,200 lines of orchestration into Rust and keeping the Slang shaders; that is a decision of its own.
 - **Camera poses are used as given.** The trainer has no pose or lens refinement, so a splat is only as sharp as its poses. Images stored at a different rotation from their poses are not detected either: see [Benchmarks](#benchmarks).
+- **Depth maps need the patched trainer, and normal maps are not used at all.** The depth loss took away a quarter to a half of the floating splats, not the nine tenths that separate this trainer from Spirula Studio on a walked scene. Spirula Studio also fits a correction to each map as it trains, which is not done here.
 - **Masks are not used.** A Spirula dataset's `masks/` is reported and left out; the trainer only knows an image's own alpha channel.
 - **Spherical cameras are refused**, and a fisheye loses its outer field of view when undistorted. Spirula Studio trains both as they are.
 - **Linux and macOS are untested.** It builds from the same source and the trainer supports both.
@@ -222,7 +263,8 @@ To do:
 
 - **Bake the mip filter.** Fold `filter_3D` into each splat's scales and opacity (the way Mip-Splatting's own fused export does) and write a plain 3DGS PLY, so a viewer that ignores the property draws the splat as it was trained.
 - Warn when a dataset's images do not match its poses, by comparing the colours of its 3D points with the pixels they project to.
-- Check the rules on more datasets, at larger training sizes, and from viewpoints off the camera path.
+- Check the rules on more datasets and at larger training sizes.
+- Turn on the trainer's per-image exposure model (`-- --ppisp`) when a set's exposure varies: on the walk-along set it added about 0.35 dB once each render's colour was matched to its photo.
 - Fetch and set up the trainer on first run.
 
 ## Build
@@ -234,4 +276,4 @@ cargo test
 
 ## Licences
 
-vperf-gs is Apache-2.0. perf-gs is Electronic Arts', under the BSD 3-Clause licence, and is run as a separate program, not included here. COLMAP is BSD-licensed and likewise separate.
+vperf-gs is Apache-2.0. perf-gs is Electronic Arts', under the BSD 3-Clause licence, and is run as a separate program, not included here. `patches/perf-gs-depth.patch` is a change to perf-gs and carries lines of it for context: it is under perf-gs's licence, not Apache-2.0. COLMAP is BSD-licensed and likewise separate.

@@ -424,6 +424,25 @@ pub fn points_txt_to_bin(src: &Path, dst: &Path) -> Result<u64, String> {
     Ok(n)
 }
 
+/// About `keep` of the points in a points3D.bin, taken evenly through the file.
+pub fn sample_points_bin(path: &Path, keep: u64) -> Result<Vec<[f64; 3]>, String> {
+    let mut b = Bin { r: open(path)?, path };
+    let n = b.u64()?;
+    let stride = (n / keep.max(1)).max(1);
+    let mut out = Vec::new();
+    for i in 0..n {
+        b.skip(8)?; // id
+        let p = [b.f64()?, b.f64()?, b.f64()?];
+        b.skip(11)?; // colour and error
+        let track = b.u64()?;
+        b.skip(track.saturating_mul(8))?;
+        if i % stride == 0 && p.iter().all(|v| v.is_finite()) {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
 pub fn write_empty_points_bin(dst: &Path) -> Result<(), String> {
     std::fs::write(dst, 0u64.to_le_bytes()).map_err(werr(dst))
 }
@@ -498,6 +517,9 @@ mod tests {
         assert_eq!(m.images[0].name, "sub/x y.png");
         assert_eq!(m.images[0].t, [0.1, 0.2, 0.3]);
         assert_eq!(m.points, Some(2));
+        // The second point sits past the first one's track.
+        assert_eq!(sample_points_bin(&dir.join("points3D.bin"), 10).unwrap(), [[0.5, 1.5, 2.5], [1.0, 1.0, 1.0]]);
+        assert_eq!(sample_points_bin(&dir.join("points3D.bin"), 1).unwrap(), [[0.5, 1.5, 2.5]]);
     }
 
     #[test]

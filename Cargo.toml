@@ -1,6 +1,6 @@
 [package]
 name = "vperf-gs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A COLMAP dataset in, a trained Gaussian splat out: the perf-gs trainer as one command"
 license = "Apache-2.0"

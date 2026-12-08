@@ -1,0 +1,1796 @@
+diff --git a/shaders/common/depth_supervision.slang b/shaders/common/depth_supervision.slang
+new file mode 100644
+index 0000000..7b07f98
+--- /dev/null
++++ b/shaders/common/depth_supervision.slang
+@@ -0,0 +1,14 @@
++// Depth supervision switch (fork addition, not in upstream perf-gs).
++
++#ifndef TRAINER_DEPTH_SUPERVISION_SLANG
++#define TRAINER_DEPTH_SUPERVISION_SLANG
++
++// Host sets 1 when a run supervises rendered depth (--depth-weight > 0). The blend then carries
++// each splat's view-space depth as one more blended value beside its color: a depth image out of
++// the forward, one more checkpoint value, and one more gradient seed out of the backward. At 0
++// every kernel compiles to exactly what it was.
++#ifndef DEPTH_SUPERVISION
++#define DEPTH_SUPERVISION 0
++#endif
++
++#endif // TRAINER_DEPTH_SUPERVISION_SLANG
+diff --git a/shaders/common/types.slang b/shaders/common/types.slang
+index 7390ce9..78614e2 100644
+--- a/shaders/common/types.slang
++++ b/shaders/common/types.slang
+@@ -7,6 +7,7 @@
+ 
+ #include "camera.slang"
+ #include "fixed_point.slang"
++#include "depth_supervision.slang"
+ #include "primitives/gaussian/types.slang"
+ 
+ struct Projected2DGaussian
+@@ -26,6 +27,9 @@ struct BlendData
+     float  amplitude;       // splatAmplitude(opacity logit, Mip compensation)
+     float3 color;           // this view's color: shDC(sh0), or the SH evaluation
+     float  opacity;         // == Gaussian3D.opacity (pre-sigmoid logit); shapes opaque_core only
++#if DEPTH_SUPERVISION
++    float  depth;           // == Projected2DGaussian.depth_vs: the value a depth render blends
++#endif
+ };
+ 
+ #endif // TRAINER_TYPES_SLANG
+diff --git a/shaders/core/interfaces.slang b/shaders/core/interfaces.slang
+index 32077d8..1cc863f 100644
+--- a/shaders/core/interfaces.slang
++++ b/shaders/core/interfaces.slang
+@@ -7,6 +7,7 @@
+ #define TRAINER_CORE_INTERFACES_SLANG
+ 
+ #include "../common/camera.slang"   // CameraData (projection contract)
++#include "../common/depth_supervision.slang"
+ 
+ interface IBlendablePrimitive : IDifferentiable
+ {
+@@ -14,6 +15,12 @@ interface IBlendablePrimitive : IDifferentiable
+     [Differentiable] float coverage(no_diff float2 pixel);
+ 
+     [Differentiable] float3 color();
++
++#if DEPTH_SUPERVISION
++    // View-space depth blended beside the color. Constant per primitive and view, so the blend
++    // backward treats it as a value: its gradient reaches the mean in the projection backward.
++    float viewDepth();
++#endif
+ }
+ 
+ [Differentiable]
+diff --git a/shaders/losses/depth_loss.slang b/shaders/losses/depth_loss.slang
+new file mode 100644
+index 0000000..b5f5a7f
+--- /dev/null
++++ b/shaders/losses/depth_loss.slang
+@@ -0,0 +1,188 @@
++// Depth supervision against a per-view depth map that is right only up to a scale and a shift of
++// its own (a single-image depth network's output). Fork addition, not in upstream perf-gs.
++//
++// The loss is weight * (1 - r), r the Pearson correlation over the image between the rendered
++// expected depth x = output_depth / coverage and the map y. Correlation ignores the map's scale
++// and shift, so nothing has to be fitted. Pixels count where the map has a value (y > 0) and the
++// splats cover at least DEPTH_MIN_COVERAGE of the pixel.
++//
++// The map may be smaller than the frame (depth networks work at a fraction of the photo's size):
++// each pixel reads the map texel it falls in, so a map costs the memory of its own resolution.
++//
++// Five small passes: row sums of (n, x, y); their total and the means; row sums of the centred
++// second moments (centred, since float32 sums of x*x lose a variance that is small beside the
++// mean); their total; then the per-pixel gradient onto output_depth and onto coverage.
++
++#include "../common/stbn.slang"
++
++static const float DEPTH_MIN_COVERAGE = 0.5;
++// Fewer shared pixels than this is no image to correlate over.
++static const float DEPTH_MIN_PIXELS = 64.0;
++
++// Layout of depth_stats, written by depthReduce.
++static const uint STAT_COUNT = 0u;
++static const uint STAT_MEAN_X = 1u;
++static const uint STAT_MEAN_Y = 2u;
++static const uint STAT_XX = 4u;
++static const uint STAT_YY = 5u;
++static const uint STAT_XY = 6u;
++static const uint STAT_CORRELATION = 7u;   // for the host to report; 0 where undefined
++static const uint ROW_STRIDE = 4u;
++
++// This pixel's rendered expected depth and target, when it has both.
++bool depthPair(uint2 p,
++               uint2 frame_dim,
++               RWTexture2D<float4> output_image,
++               RWTexture2D<float> output_depth,
++               Texture2D<float> depth_target,
++               out float x, out float y, out float coverage)
++{
++    uint2 target_dim;
++    depth_target.GetDimensions(target_dim.x, target_dim.y);
++    uint2 texel = min(uint2((float2(p) + 0.5) * float2(target_dim) / float2(frame_dim)),
++                      target_dim - 1u);
++    y = depth_target[texel];
++    coverage = output_image[p].a;
++    x = 0.0;
++    if (!(y > 0.0) || !(coverage >= DEPTH_MIN_COVERAGE))
++        return false;
++    x = output_depth[p] / coverage;
++    return true;
++}
++
++// Whether the image has enough spread on both sides for a correlation to mean anything.
++bool depthCorrelationDefined(float count, float mean_x, float xx, float yy)
++{
++    return count >= DEPTH_MIN_PIXELS
++        && xx > 1e-10 * count * mean_x * mean_x
++        && yy > 1e-10 * count;
++}
++
++// Pass 1 (centred == 0): per row, the count and the sums of x and y.
++// Pass 3 (centred == 1): per row, the sums of (x - mean_x)^2, (y - mean_y)^2 and their product.
++[shader("compute")]
++[numthreads(64, 1, 1)]
++void depthRowSums(
++    uint3 dtid: SV_DispatchThreadID,
++    RWTexture2D<float4> output_image,
++    RWTexture2D<float> output_depth,
++    Texture2D<float> depth_target,
++    StructuredBuffer<float> depth_stats,
++    RWStructuredBuffer<float> depth_rows,     // [height * ROW_STRIDE]
++    uniform uint2 frame_dim,
++    uniform uint centred)
++{
++    uint row = dtid.x;
++    if (row >= frame_dim.y) return;
++
++    float mean_x = depth_stats[STAT_MEAN_X];
++    float mean_y = depth_stats[STAT_MEAN_Y];
++    float3 sums = float3(0.0);
++    for (uint column = 0u; column < frame_dim.x; ++column)
++    {
++        float x, y, coverage;
++        if (!depthPair(uint2(column, row), frame_dim, output_image, output_depth, depth_target,
++                       x, y, coverage))
++            continue;
++        if (centred == 0u)
++        {
++            sums += float3(1.0, x, y);
++        }
++        else
++        {
++            float dx = x - mean_x;
++            float dy = y - mean_y;
++            sums += float3(dx * dx, dy * dy, dx * dy);
++        }
++    }
++    depth_rows[row * ROW_STRIDE + 0u] = sums.x;
++    depth_rows[row * ROW_STRIDE + 1u] = sums.y;
++    depth_rows[row * ROW_STRIDE + 2u] = sums.z;
++}
++
++// Passes 2 and 4: add the rows up. One thread: a few thousand additions.
++[shader("compute")]
++[numthreads(1, 1, 1)]
++void depthReduce(
++    uint3 dtid: SV_DispatchThreadID,
++    StructuredBuffer<float> depth_rows,
++    RWStructuredBuffer<float> depth_stats,    // [8]
++    uniform uint rows,
++    uniform uint centred)
++{
++    float3 total = float3(0.0);
++    for (uint row = 0u; row < rows; ++row)
++        total += float3(depth_rows[row * ROW_STRIDE + 0u],
++                        depth_rows[row * ROW_STRIDE + 1u],
++                        depth_rows[row * ROW_STRIDE + 2u]);
++    if (centred == 0u)
++    {
++        float count = total.x;
++        depth_stats[STAT_COUNT] = count;
++        depth_stats[STAT_MEAN_X] = count > 0.0 ? total.y / count : 0.0;
++        depth_stats[STAT_MEAN_Y] = count > 0.0 ? total.z / count : 0.0;
++    }
++    else
++    {
++        depth_stats[STAT_XX] = total.x;
++        depth_stats[STAT_YY] = total.y;
++        depth_stats[STAT_XY] = total.z;
++        bool defined = depthCorrelationDefined(depth_stats[STAT_COUNT], depth_stats[STAT_MEAN_X],
++                                               total.x, total.y);
++        depth_stats[STAT_CORRELATION] = defined ? total.z / sqrt(total.x * total.y) : 0.0;
++    }
++}
++
++// Pass 5: dL/d(output_depth) into dL_dD, and the coverage term added to dL_dC.a, which the image
++// loss has already written. Sum-over-pixels convention like the image loss: the host passes
++// weight = depth weight * pixel count, so the term weighs against a per-pixel-mean image loss.
++[shader("compute")]
++[numthreads(16, 16, 1)]
++void depthLossGrad(
++    uint3 dtid: SV_DispatchThreadID,
++    RWTexture2D<float4> output_image,
++    RWTexture2D<float> output_depth,
++    Texture2D<float> depth_target,
++    StructuredBuffer<float> depth_stats,
++    RWTexture2D<float4> dL_dC,
++    RWTexture2D<float> dL_dD,
++    // STBN sparse supervision, as in the image loss; stbn_tile_pixels == TILE_AREA disables it.
++    StructuredBuffer<uint> stbn_table,
++    uniform uint2 stbn_dims,
++    uniform uint stbn_slice,
++    uniform uint stbn_tile_pixels,
++    uniform uint2 frame_dim,
++    uniform float weight)
++{
++    uint2 p = dtid.xy;
++    if (p.x >= frame_dim.x || p.y >= frame_dim.y) return;
++
++    // Rewritten every iteration, so a pixel with nothing to say writes zero.
++    dL_dD[p] = 0.0;
++
++    float count = depth_stats[STAT_COUNT];
++    float mean_x = depth_stats[STAT_MEAN_X];
++    float mean_y = depth_stats[STAT_MEAN_Y];
++    float xx = depth_stats[STAT_XX];
++    float yy = depth_stats[STAT_YY];
++    float xy = depth_stats[STAT_XY];
++    if (!depthCorrelationDefined(count, mean_x, xx, yy))
++        return;
++    if (!stbnSelected(stbn_table, p, stbn_dims, stbn_slice, stbn_tile_pixels))
++        return;
++
++    float x, y, coverage;
++    if (!depthPair(p, frame_dim, output_image, output_depth, depth_target, x, y, coverage))
++        return;
++
++    // r = xy / sqrt(xx * yy); dr/dx_i = ((y_i - mean_y) - (xy / xx) * (x_i - mean_x)) / sqrt(xx * yy).
++    float norm = sqrt(xx * yy);
++    float dr_dx = ((y - mean_y) - (xy / xx) * (x - mean_x)) / norm;
++    float dL_dx = -weight * dr_dx * stbnWeight(stbn_tile_pixels);
++
++    // x = output_depth / coverage.
++    dL_dD[p] = dL_dx / coverage;
++    float4 image_gradient = dL_dC[p];
++    image_gradient.a -= dL_dx * x / coverage;
++    dL_dC[p] = image_gradient;
++}
+diff --git a/shaders/primitives/disk/blend.slang b/shaders/primitives/disk/blend.slang
+index d76ff72..a53dbae 100644
+--- a/shaders/primitives/disk/blend.slang
++++ b/shaders/primitives/disk/blend.slang
+@@ -29,6 +29,14 @@ struct DiskPrimitive : IBlendablePrimitive
+         return color_value;
+     }
+ 
++#if DEPTH_SUPERVISION
++    // Disks are a screen-space test primitive with no depth of their own.
++    float viewDepth()
++    {
++        return 0.0;
++    }
++#endif
++
+     static DiskPrimitive make(Disk2D disk)
+     {
+         DiskPrimitive primitive;
+diff --git a/shaders/primitives/gaussian/blend.slang b/shaders/primitives/gaussian/blend.slang
+index 73fbe06..260bb2c 100644
+--- a/shaders/primitives/gaussian/blend.slang
++++ b/shaders/primitives/gaussian/blend.slang
+@@ -18,6 +18,14 @@ struct GaussianPrimitive : IBlendablePrimitive
+     float  amplitude;               // splatAmplitude(opacity logit, Mip compensation)
+     float  opacity;                 // pre-sigmoid logit
+     float3 rgb;                     // this view's color
++#if DEPTH_SUPERVISION
++    float  depth;                   // view-space depth of the mean
++
++    float viewDepth()
++    {
++        return depth;
++    }
++#endif
+ 
+     [Differentiable]
+     float coverage(no_diff float2 pixel)
+@@ -40,6 +48,9 @@ struct GaussianPrimitive : IBlendablePrimitive
+         g.amplitude = bd.amplitude;
+         g.opacity = bd.opacity;
+         g.rgb = bd.color;
++#if DEPTH_SUPERVISION
++        g.depth = bd.depth;
++#endif
+         return g;
+     }
+ 
+@@ -52,6 +63,9 @@ struct GaussianPrimitive : IBlendablePrimitive
+         g.amplitude = 0.0;
+         g.opacity = 0.0;
+         g.rgb = float3(0.0);
++#if DEPTH_SUPERVISION
++        g.depth = 0.0;
++#endif
+         return g;
+     }
+ }
+diff --git a/shaders/rasterize/tile_binned/backward_persplat.slang b/shaders/rasterize/tile_binned/backward_persplat.slang
+index ebddd51..cb1cfc4 100644
+--- a/shaders/rasterize/tile_binned/backward_persplat.slang
++++ b/shaders/rasterize/tile_binned/backward_persplat.slang
+@@ -30,6 +30,12 @@ static const float ALPHA_MIN_TRACK = 1.0 / 255.0;
+ #define BACKWARD_BLEND_SCAN_MODE 0
+ #endif
+ 
++// Depth rides the fused scan as one more term of its scalar (dL/dD * depth beside dot(dL/dC, color));
++// the separate-scan mode would need a fourth summed channel, which is not written.
++#if DEPTH_SUPERVISION && BACKWARD_BLEND_SCAN_MODE != 0
++#error "DEPTH_SUPERVISION needs the fused blend scan (BACKWARD_BLEND_SCAN_MODE 0)."
++#endif
++
+ #if BACKWARD_BLEND_SCAN_MODE != 0
+ // On a 64-lane wave make the lower bucket contribute the identity to the upper bucket's prefix.
+ float bucketPrefixProduct(float x)
+@@ -137,6 +143,9 @@ static const uint STAGED_PIXELS = TILE_AREA / BACKWARD_PIXEL_STRIDE;
+ #endif
+ 
+ groupshared uint2  gs_checkpoints[NUM_WARPS][STAGED_PIXELS]; // (T,RGB) as fp16
++#if DEPTH_SUPERVISION
++groupshared float  gs_checkpoints_depth[NUM_WARPS][STAGED_PIXELS]; // depth blended in front
++#endif
+ 
+ // Pixels the per-bucket backward advances together (independent scans that overlap their latency).
+ static const int PIXELS_PER_STEP = 2;
+@@ -511,6 +520,12 @@ void backwardRasterizePerBucket(
+     RWTexture2D<float4> output_image,
+     RWTexture2D<uint> gaussian_count_per_pixel,
+     RWTexture2D<float4> dL_dC_texture,
++#if DEPTH_SUPERVISION
++    StructuredBuffer<float> raster_checkpoints_depth,
++    RWTexture2D<float> output_depth,            // blended depth, before the division by coverage
++    RWTexture2D<float> dL_dD_texture,           // the loss's gradient on output_depth
++    RWStructuredBuffer<fixed_t> grad_depth,     // per splat, on its view-space depth
++#endif
+     RWStructuredBuffer<fixed_t> grad_mean2d_x,
+     RWStructuredBuffer<fixed_t> grad_mean2d_y,
+     RWStructuredBuffer<fixed_t> grad_conic_a,
+@@ -589,6 +604,9 @@ void backwardRasterizePerBucket(
+             uint p = stbnPixelAtSlot(stbn_table, stbn_base, k);
+             gs_stbn_visit[warp_idx][k] = p;
+             gs_checkpoints[warp_idx][k] = raster_checkpoints[cp_base + p];
++#if DEPTH_SUPERVISION
++            gs_checkpoints_depth[warp_idx][k] = raster_checkpoints_depth[cp_base + p];
++#endif
+         }
+     }
+ #else
+@@ -597,7 +615,13 @@ void backwardRasterizePerBucket(
+     {
+         uint cp_base = checkpointIndex(cp_bucket, 0u);
+         for (uint k = lane; k < STAGED_PIXELS; k += RASTER_BUCKET_SIZE)
++        {
+             gs_checkpoints[warp_idx][k] = raster_checkpoints[cp_base + phase + k * BACKWARD_PIXEL_STRIDE];
++#if DEPTH_SUPERVISION
++            gs_checkpoints_depth[warp_idx][k] =
++                raster_checkpoints_depth[cp_base + phase + k * BACKWARD_PIXEL_STRIDE];
++#endif
++        }
+     }
+ #endif
+     // RAW: the pixel loop reads checkpoints staged by other lanes; every warp must arrive first.
+@@ -626,6 +650,10 @@ void backwardRasterizePerBucket(
+     GaussianPrimitive prim = splat_valid ? GaussianPrimitive.make(blend_only_data)
+                                          : GaussianPrimitive.none();
+     float3 c_i = prim.color();
++#if DEPTH_SUPERVISION
++    float  d_i = prim.viewDepth();
++    float  acc_depth = 0.0;
++#endif
+ 
+     // hardness 1 = alpha-over, k > 1 sharpens extinction (core/compositor.slang).
+     Compositor comp;
+@@ -683,6 +711,10 @@ void backwardRasterizePerBucket(
+         float dLdC_C_checkpoint[PIXELS_PER_STEP];
+         float4 dLdC4[PIXELS_PER_STEP];
+         float4 C_total[PIXELS_PER_STEP];
++#if DEPTH_SUPERVISION
++        float dLdD[PIXELS_PER_STEP];
++        float dLdD_D_total[PIXELS_PER_STEP];
++#endif
+         PixelStepVector T_step;
+         PixelStepVector dLdC_weight;
+         [unroll]
+@@ -701,6 +733,14 @@ void backwardRasterizePerBucket(
+             C_total[j].rgb /= gain;  // Checkpoints and splat colors are in scene space.
+             dLdC_c[j] = dot(dLdC4[j].rgb, c_i);
+             dLdC_C_checkpoint[j] = dot(dLdC4[j].rgb, C_checkpoint[j]);
++#if DEPTH_SUPERVISION
++            // Depth is a fourth blended value with its own image gradient: every dot(dL_dC, .) the
++            // scan and the coverage gradient use gains the term dL_dD * (that value's depth).
++            dLdD[j] = dL_dD_texture[pixel[j]];
++            dLdD_D_total[j] = dLdD[j] * output_depth[pixel[j]];
++            dLdC_c[j] += dLdD[j] * d_i;
++            dLdC_C_checkpoint[j] += dLdD[j] * gs_checkpoints_depth[warp_idx][slot[j]];
++#endif
+ 
+             alpha[j] = 0.0;
+             alpha_unclamped[j] = false;
+@@ -748,9 +788,15 @@ void backwardRasterizePerBucket(
+ 
+                 acc_color += dLdC4[j].rgb * alpha_T;
+                 acc_weight += alpha_T;
++#if DEPTH_SUPERVISION
++                acc_depth += dLdD[j] * alpha_T;
++#endif
+ 
+ #if BACKWARD_BLEND_SCAN_MODE == 0
+                 float dLdC_Cbehind = dot(dLdC4[j].rgb, C_total[j].rgb) - dLdC_C_in_front - dLdC_contrib;
++#if DEPTH_SUPERVISION
++                dLdC_Cbehind += dLdD_D_total[j];
++#endif
+                 float dL_dalpha = comp.coverageGrad(alpha[j], dLdC_c[j], T_i, dLdC_Cbehind, dLdC4[j].a,
+                                                     T_final);
+ #else
+@@ -793,6 +839,9 @@ void backwardRasterizePerBucket(
+             acc_absx *= s;
+             acc_absy *= s;
+             acc_weight *= s;
++#if DEPTH_SUPERVISION
++            acc_depth *= s;
++#endif
+         }
+         if (track_blend_weight != 0u)
+         {
+@@ -811,6 +860,9 @@ void backwardRasterizePerBucket(
+         InterlockedAdd(grad_color_r[g_idx], toFixed(acc_color.x));
+         InterlockedAdd(grad_color_g[g_idx], toFixed(acc_color.y));
+         InterlockedAdd(grad_color_b[g_idx], toFixed(acc_color.z));
++#if DEPTH_SUPERVISION
++        InterlockedAdd(grad_depth[g_idx], toFixed(acc_depth));
++#endif
+         if (track_screen_grad != 0u)
+         {
+             InterlockedAdd(grad_2d_x_iter[g_idx], toFixed(acc_absx));
+diff --git a/shaders/rasterize/tile_binned/bin_count.slang b/shaders/rasterize/tile_binned/bin_count.slang
+index 688df35..a495f8b 100644
+--- a/shaders/rasterize/tile_binned/bin_count.slang
++++ b/shaders/rasterize/tile_binned/bin_count.slang
+@@ -88,6 +88,9 @@ void binCount(
+     bd.amplitude = splatAmplitude(g.opacity, comp);
+     bd.color = shDC(g.sh0);
+     bd.opacity = g.opacity;
++#if DEPTH_SUPERVISION
++    bd.depth = depth_vs;
++#endif
+     blend_data[gid] = bd;
+ 
+     if (depth_vs < z_near) return;
+diff --git a/shaders/rasterize/tile_binned/blend_forward.slang b/shaders/rasterize/tile_binned/blend_forward.slang
+index 4f9f836..c38973a 100644
+--- a/shaders/rasterize/tile_binned/blend_forward.slang
++++ b/shaders/rasterize/tile_binned/blend_forward.slang
+@@ -24,10 +24,19 @@ void blendForward<S : IPrimitiveSource, let N : int>(
+     uint tile_bucket_base,
+     StructuredBuffer<uint> sorted_primitive_ids,
+     RWStructuredBuffer<uint2> raster_checkpoints,
++#if DEPTH_SUPERVISION
++    // Depth blended in front of each bucket, beside raster_checkpoints at the same index.
++    RWStructuredBuffer<float> raster_checkpoints_depth,
++#endif
+     float extinction_hardness,
+     out float3 color[N],
+     out float transmittance[N],
+-    out uint processed[N])
++    out uint processed[N]
++#if DEPTH_SUPERVISION
++    // Sum of depth * weight * T, like color: divide by coverage for the expected depth.
++    , out float depth[N]
++#endif
++    )
+ {
+     Compositor compositor;
+     compositor.hardness = extinction_hardness;
+@@ -41,6 +50,9 @@ void blendForward<S : IPrimitiveSource, let N : int>(
+         transmittance[j] = 1.0;
+         processed[j] = 0u;
+         active[j] = valid_pixel[j];
++#if DEPTH_SUPERVISION
++        depth[j] = 0.0;
++#endif
+     }
+ 
+     for (uint local_index = 0u; local_index < primitive_count; ++local_index)
+@@ -56,13 +68,21 @@ void blendForward<S : IPrimitiveSource, let N : int>(
+             if (!active[j])
+                 continue;
+             if (bucket_start)
++            {
+                 raster_checkpoints[checkpointIndex(bucket, pixel_in_tile[j])] =
+                     packCheckpoint(transmittance[j], color[j]);
++#if DEPTH_SUPERVISION
++                raster_checkpoints_depth[checkpointIndex(bucket, pixel_in_tile[j])] = depth[j];
++#endif
++            }
+ 
+             float alpha = min(primitive.coverage(pixel_center[j]), BLEND_ALPHA_MAX);
+             if (alpha >= BLEND_ALPHA_MIN)
+             {
+                 color[j] += primitive.color() * compositor.weight(alpha) * transmittance[j];
++#if DEPTH_SUPERVISION
++                depth[j] += primitive.viewDepth() * compositor.weight(alpha) * transmittance[j];
++#endif
+                 transmittance[j] *= compositor.transmittance(alpha);
+                 processed[j] = local_index + 1u;
+                 active[j] = transmittance[j] >= BLEND_T_EARLY_BREAK;
+diff --git a/shaders/rasterize/tile_binned/forward.slang b/shaders/rasterize/tile_binned/forward.slang
+index 20f4974..02eb241 100644
+--- a/shaders/rasterize/tile_binned/forward.slang
++++ b/shaders/rasterize/tile_binned/forward.slang
+@@ -29,6 +29,11 @@ void forwardRasterize(
+     // Ragged (CSR) (T, C_in_front) checkpoints, one per RASTER_BUCKET_SIZE splats, for the per-splat backward.
+     StructuredBuffer<uint> bucket_offsets,
+     RWStructuredBuffer<uint2> raster_checkpoints,
++#if DEPTH_SUPERVISION
++    RWStructuredBuffer<float> raster_checkpoints_depth,
++    // Blended depth, not yet divided by coverage (output_image.a).
++    RWTexture2D<float> output_depth,
++#endif
+     RWTexture2D<float4> output_image,
+     RWTexture2D<uint> gaussian_count_per_pixel,
+     uniform float extinction_hardness)
+@@ -65,10 +70,18 @@ void forwardRasterize(
+     float3 C[PIXELS_PER_THREAD];
+     float T[PIXELS_PER_THREAD];
+     uint processed[PIXELS_PER_THREAD];
++#if DEPTH_SUPERVISION
++    float D[PIXELS_PER_THREAD];
++    blendForward<GaussianSource, PIXELS_PER_THREAD>(
++        src, t_start, tile_count, pixel_center, valid_pixel,
++        pixel_in_tile, tile_bucket_base, sorted_gaussian_ids,
++        raster_checkpoints, raster_checkpoints_depth, extinction_hardness, C, T, processed, D);
++#else
+     blendForward<GaussianSource, PIXELS_PER_THREAD>(
+         src, t_start, tile_count, pixel_center, valid_pixel,
+         pixel_in_tile, tile_bucket_base, sorted_gaussian_ids,
+         raster_checkpoints, extinction_hardness, C, T, processed);
++#endif
+ 
+     [unroll]
+     for (uint j = 0u; j < PIXELS_PER_THREAD; ++j)
+@@ -78,5 +91,8 @@ void forwardRasterize(
+         // The backward recovers final transmittance as T = 1 - output_image.a.
+         output_image[pixel[j]] = float4(C[j] * camera[0].lensGain(pixel[j]), 1.0 - T[j]);
+         gaussian_count_per_pixel[pixel[j]] = processed[j];
++#if DEPTH_SUPERVISION
++        output_depth[pixel[j]] = D[j];
++#endif
+     }
+ }
+diff --git a/shaders/rasterize/tile_binned/projection_backward.slang b/shaders/rasterize/tile_binned/projection_backward.slang
+index 288e8b7..3687e26 100644
+--- a/shaders/rasterize/tile_binned/projection_backward.slang
++++ b/shaders/rasterize/tile_binned/projection_backward.slang
+@@ -24,6 +24,10 @@ void projectionBackward(
+     RWStructuredBuffer<fixed_t> grad_conic_b,
+     RWStructuredBuffer<fixed_t> grad_conic_c,
+     RWStructuredBuffer<fixed_t> grad_amplitude,
++#if DEPTH_SUPERVISION
++    // On the splat's view-space depth, from the depth image's gradient.
++    RWStructuredBuffer<fixed_t> grad_depth,
++#endif
+     // The blend backward already added any direct (opaque_core falloff) term; this adds the amplitude's.
+     RWStructuredBuffer<fixed_t> grad_opacity,
+     // 3D parameter gradients (this kernel is the sole writer per gaussian).
+@@ -55,10 +59,18 @@ void projectionBackward(
+     fixed_t seed_mean_x = grad_mean2d_x[gid], seed_mean_y = grad_mean2d_y[gid];
+     fixed_t seed_conic_a = grad_conic_a[gid], seed_conic_b = grad_conic_b[gid];
+     fixed_t seed_conic_c = grad_conic_c[gid], seed_amplitude = grad_amplitude[gid];
++#if DEPTH_SUPERVISION
++    fixed_t seed_depth = grad_depth[gid];
++#else
++    fixed_t seed_depth = fixed_t(0);
++#endif
+     // Reset for the next step; untouched slots are already zero, so no capacity-wide clear is needed.
+-    if ((seed_mean_x | seed_mean_y | seed_conic_a | seed_conic_b | seed_conic_c | seed_amplitude)
+-        != fixed_t(0))
++    if ((seed_mean_x | seed_mean_y | seed_conic_a | seed_conic_b | seed_conic_c | seed_amplitude
++         | seed_depth) != fixed_t(0))
+     {
++#if DEPTH_SUPERVISION
++        grad_depth[gid] = fixed_t(0);
++#endif
+         grad_mean2d_x[gid] = fixed_t(0); grad_mean2d_y[gid] = fixed_t(0);
+         grad_conic_a[gid] = fixed_t(0); grad_conic_b[gid] = fixed_t(0);
+         grad_conic_c[gid] = fixed_t(0); grad_amplitude[gid] = fixed_t(0);
+@@ -97,10 +109,11 @@ void projectionBackward(
+         grad_opacity[gid] += toFixed(dp_logit.d);
+     }
+ 
+-    // Depth/det seeds are 0; the projectModel wrapper exists because interface methods aren't bwd_diff-able.
++    // The det seed is 0, and the depth seed too unless depth is supervised; the projectModel wrapper
++    // exists because interface methods aren't bwd_diff-able.
+     bwd_diff(projectModel<GaussianModel>)(
+         dp_model, camera[0], f3d, kernel_size, mip_enabled,
+-        grad_mean2d, dp_cov2d.d, 0.0, 0.0, dp_comp.d);
++        grad_mean2d, dp_cov2d.d, fromFixed(seed_depth), 0.0, dp_comp.d);
+ 
+     // Sole writer, so a plain store; later regularization/Adam dispatches InterlockedAdd on top.
+     grad_mean_x[gid] = toFixed(dp_model.d.mean.x);
+diff --git a/src/trainer/backend/compute/fixed_point.py b/src/trainer/backend/compute/fixed_point.py
+index 070b296..66cf157 100644
+--- a/src/trainer/backend/compute/fixed_point.py
++++ b/src/trainer/backend/compute/fixed_point.py
+@@ -27,14 +27,15 @@ FIXED_POINT_INT32 = FixedPointFormat(dtype=np.int32, buffer_dtype="int", scale=4
+ 
+ def supports_int64_atomics(device: spy.Device) -> bool:
+     """Whether ``device`` supports 64-bit integer buffer atomics in compute shaders."""
+-    if device.has_feature(spy.Feature.atomic_int64):
+-        return True
+-    # SlangPy's D3D12 backend omits Feature.atomic_int64 even when SM 6.6 int64 atomics work.
+-    return (
+-        device.info.api_name == "D3D12"
+-        and device.has_feature(spy.Feature.sm_6_6)
+-        and device.has_feature(spy.Feature.int64)
+-    )
++    if device.info.api_name == "D3D12":
++        # On D3D12 they compile only at Shader Model 6.6, whatever Feature.atomic_int64 says
++        # (SlangPy has both omitted it where they work and reported it where they do not).
++        # Windows 10 reaches 6.6 only through the Agility SDK, which D3D12 loads from a path
++        # relative to the executable: a Python on another drive than SlangPy stops at 6.5,
++        # and dxc then rejects every 64-bit atomic (fork fix, not in upstream perf-gs).
++        return (device.has_feature(spy.Feature.sm_6_6)
++                and device.has_feature(spy.Feature.int64))
++    return device.has_feature(spy.Feature.atomic_int64)
+ 
+ 
+ def _session_defines(source: Any) -> dict[str, str] | None:
+diff --git a/src/trainer/backend/memory/buffers.py b/src/trainer/backend/memory/buffers.py
+index 58fe269..92270a1 100644
+--- a/src/trainer/backend/memory/buffers.py
++++ b/src/trainer/backend/memory/buffers.py
+@@ -158,6 +158,10 @@ class RasterResources:
+     cluster_visible: spy.NDBuffer
+     cluster_aabb_min: spy.NDBuffer | None = None
+     cluster_aabb_max: spy.NDBuffer | None = None
++    # Depth supervision (shaders compiled with DEPTH_SUPERVISION): the blended depth image and
++    # the depth in front of each bucket, beside raster_checkpoints.
++    output_depth: spy.Texture | None = None
++    raster_checkpoints_depth: spy.NDBuffer | None = None
+ 
+ 
+ @dataclass
+@@ -193,6 +197,14 @@ class LossResources:
+     ssim_m3: spy.Texture
+ 
+ 
++@dataclass
++class DepthResources:
++    """Depth supervision's loss-side resources (see shaders/losses/depth_loss.slang)."""
++    gradient: spy.Texture             # dL/d(output_depth)
++    rows: spy.NDBuffer                # per-row partial sums, four floats a row
++    stats: spy.NDBuffer               # the image's count, means and centred moments
++
++
+ @dataclass
+ class PpispResources:
+     image: spy.Texture
+@@ -293,6 +305,7 @@ class GaussianBuffers:
+     mip: MipResources | None = None
+     eta: EtaResources | None = None
+     structure: StructureSplitResources | None = None
++    depth: DepthResources | None = None
+ 
+     @property
+     def num_tiles(self) -> int:
+@@ -442,6 +455,15 @@ def _tile_grid(width: int, height: int) -> tuple[int, int]:
+     return ceil_div(width, TILE_WIDTH), ceil_div(height, TILE_HEIGHT)
+ 
+ 
++def _allocate_depth_raster(allocator: _Alloc, max_buckets: int) -> dict:
++    """What the forward writes when the shaders carry depth; the viewer's forward needs it too."""
++    return {
++        "output_depth": allocator.tex(spy.Format.r32_float, "output_depth"),
++        "raster_checkpoints_depth": allocator.typed_buffer(
++            "raster_checkpoints_depth", "float", max_buckets * TILE_AREA),
++    }
++
++
+ def allocate(
+     device: spy.Device,
+     shared_data_module: spy.Module,
+@@ -454,6 +476,7 @@ def allocate(
+     _allocator=None,
+     *,
+     ppisp_view_count: int = 0,
++    depth_supervision: bool = False,
+ ) -> GaussianBuffers:
+     """Allocate everything forward, backward, Adam and densification use."""
+     types = _reflect_types(shared_data_module)
+@@ -504,8 +527,18 @@ def allocate(
+         )
+     grad_params = {name: allocator.fixed_buffer(f"grad_buffers[{name}]", max_splats)
+                    for name in GRAD_SCALAR_COMPONENTS}
++    # Depth supervision adds one seed: the gradient on each splat's view-space depth.
++    seed_names = GRAD_2D_SEED_COMPONENTS + (("depth",) if depth_supervision else ())
+     grad_seeds = {name: allocator.fixed_buffer(f"grad_2d_seed_buffers[{name}]", max_splats)
+-                  for name in GRAD_2D_SEED_COMPONENTS}
++                  for name in seed_names}
++    depth = depth_raster = None
++    if depth_supervision:
++        depth_raster = _allocate_depth_raster(allocator, max_buckets)
++        depth = DepthResources(
++            gradient=allocator.tex(spy.Format.r32_float, "dL_dD"),
++            rows=allocator.typed_buffer("depth.rows", "float", height * 4),
++            stats=allocator.typed_buffer("depth.stats", "float", 8),
++        )
+     adam_state = allocator.typed_buffer("adam.state", types.adam, max_splats)
+ 
+     grad_mean_2d_mag = allocator.fixed_buffer("densification.grad_mean_2d_mag", max_splats)
+@@ -591,6 +624,7 @@ def allocate(
+         cluster_aabb_min=allocator.typed_buffer("cluster_aabb_min", "float4", max_clusters),
+         cluster_aabb_max=allocator.typed_buffer("cluster_aabb_max", "float4", max_clusters),
+         cluster_visible=_all_clusters_visible(allocator, max_splats),
++        **(depth_raster or {}),
+     )
+ 
+     active_count.copy_from_numpy(np.zeros(1, dtype=np.uint32))
+@@ -603,7 +637,7 @@ def allocate(
+         primitive=primitive, scan=scan, sort=sort, raster=raster, sh=sh,
+         backward=backward, gradients=gradients, loss=loss, adam=adam,
+         densification=densification, mip=mip, eta=eta, structure=structure,
+-        ppisp=ppisp,
++        ppisp=ppisp, depth=depth,
+     )
+ 
+ 
+@@ -616,6 +650,8 @@ def allocate_viewer(
+     max_sort_pairs: int = DEFAULT_MAX_SORT_PAIRS,
+     sh_rest_floats: int = 0,
+     _allocator=None,
++    *,
++    depth_supervision: bool = False,
+ ) -> GaussianBuffers:
+     """Allocate only what the forward pass reads (several GB less than :func:`allocate`)."""
+     types = _reflect_types(shared_data_module)
+@@ -659,6 +695,7 @@ def allocate_viewer(
+         output_image=output_image,
+         gaussian_count_per_pixel=gaussian_count_per_pixel,
+         cluster_visible=_all_clusters_visible(allocator, max_splats),
++        **(_allocate_depth_raster(allocator, max_buckets) if depth_supervision else {}),
+     )
+ 
+     sh = None
+@@ -717,6 +754,7 @@ class _AllocationCounter:
+             spy.Format.rgba32_float: 16,
+             spy.Format.rgba8_unorm: 4,
+             spy.Format.r32_uint: 4,
++            spy.Format.r32_float: 4,
+         }[fmt]
+ 
+ 
+diff --git a/src/trainer/backend/render/backward.py b/src/trainer/backend/render/backward.py
+index 86f09fb..880d9aa 100644
+--- a/src/trainer/backend/render/backward.py
++++ b/src/trainer/backend/render/backward.py
+@@ -51,6 +51,7 @@ class RasterBackward(ComputePass):
+                  rasterizer: Rasterizer, primitive: PrimitiveStorage,
+                  raster: RasterResources, backward: BackwardResources,
+                  gradients: GradientResources, image_gradient: spy.Texture,
++                 depth_gradient: spy.Texture | None = None,
+                  tracking: DensificationResources,
+                  sh: SphericalHarmonicsResources | None, scan: PrefixScan,
+                  capacity: int, max_sort_pairs: int, per_splat: bool = True,
+@@ -61,6 +62,10 @@ class RasterBackward(ComputePass):
+             raise RuntimeError(
+                 "mip_enabled requires the per-splat backward: the per-pixel "
+                 "backward does not propagate opacity-compensation gradients.")
++        if depth_gradient is not None and not per_bucket:
++            raise RuntimeError(
++                "depth supervision is written for the warp-per-bucket backward only "
++                "(use_flat_bucket_backward=True).")
+         variant = (self.PER_BUCKET_KERNELS if per_bucket
+                    else self.PER_SPLAT_KERNELS if per_splat else self.PER_PIXEL_KERNELS)
+         super().__init__(commands, kernels, extra_kernels=(variant,))
+@@ -70,6 +75,7 @@ class RasterBackward(ComputePass):
+         self._backward = backward
+         self._gradients = gradients
+         self._image_gradient = image_gradient
++        self._depth_gradient = depth_gradient
+         self._tracking = tracking
+         self._sh = sh
+         self._scan = scan
+@@ -111,7 +117,14 @@ class RasterBackward(ComputePass):
+ 
+     def _blend_kwargs(self) -> dict:
+         r, grads = self._raster, self._gradients.params
++        # seed_kwargs() already carries grad_depth when the buffers were allocated with depth.
++        depth = {} if self._depth_gradient is None else {
++            "raster_checkpoints_depth": r.raster_checkpoints_depth.storage,
++            "output_depth": r.output_depth,
++            "dL_dD_texture": self._depth_gradient,
++        }
+         return dict(
++            **depth,
+             blend_data=r.blend_data.storage,
+             tile_start=r.tile_start.storage,
+             tile_end=r.tile_end.storage,
+diff --git a/src/trainer/backend/render/depth.py b/src/trainer/backend/render/depth.py
+new file mode 100644
+index 0000000..367dc04
+--- /dev/null
++++ b/src/trainer/backend/render/depth.py
+@@ -0,0 +1,103 @@
++"""Depth supervision (fork addition, not in upstream perf-gs).
++
++A run compiled with DEPTH_SUPERVISION blends each splat's view-space depth beside its color; this
++pass turns the rendered depth and a per-view depth map into the gradient the backward consumes.
++The map is right only up to a scale and a shift of its own, so the loss is one minus the Pearson
++correlation over the image (shaders/losses/depth_loss.slang).
++"""
++
++from __future__ import annotations
++
++import numpy as np
++import slangpy as spy
++
++from trainer.backend.compute.fixed_point import _session_defines
++from trainer.backend.compute.gpu import CommandRecorder
++from trainer.backend.compute.kernels import KernelLibrary
++from trainer.backend.compute.passes import ComputePass
++from trainer.backend.memory.buffers import DepthResources, RasterResources
++
++DEPTH_DEFINE = "DEPTH_SUPERVISION"
++_SHADER = "losses/depth_loss.slang"
++_STAT_COUNT = 0
++_STAT_CORRELATION = 7
++
++
++def depth_supervision_compiled(source) -> bool:
++    """Whether a device's or session's shaders carry depth (they were compiled with the define)."""
++    defines = _session_defines(source)
++    if not defines:
++        return False
++    return str(dict(defines).get(DEPTH_DEFINE, "0")).strip() not in ("", "0")
++
++
++class DepthLoss(ComputePass):
++    """Writes dL/d(output_depth), and adds the coverage term to the image gradient's alpha."""
++
++    KERNELS = {
++        "depth_rows": (_SHADER, "depthRowSums"),
++        "depth_reduce": (_SHADER, "depthReduce"),
++        "depth_grad": (_SHADER, "depthLossGrad"),
++    }
++
++    def __init__(self, device: spy.Device, commands: CommandRecorder, kernels: KernelLibrary, *,
++                 raster: RasterResources, resources: DepthResources,
++                 image_gradient: spy.Texture, width: int, height: int, weight: float) -> None:
++        super().__init__(commands, kernels)
++        self._device = device
++        self._raster = raster
++        self._r = resources
++        self._image_gradient = image_gradient
++        self._width = width
++        self._height = height
++        self.weight = float(weight)
++        # A view with no map trains on the image alone: this target's one texel is "no value".
++        self._empty = self.create_target(np.zeros((1, 1), dtype=np.uint16))
++        self.active: spy.Texture = self._empty
++        resources.stats.copy_from_numpy(np.zeros(8, dtype=np.float32))
++
++    def create_target(self, depth: np.ndarray) -> spy.Texture:
++        """A depth map as a texture: 2D uint16 of any size covering the frame, 0 = no value, any
++        linear scale."""
++        assert depth.ndim == 2 and depth.dtype == np.uint16, (
++            f"depth target {depth.shape} {depth.dtype} is not a 2D uint16 array")
++        texture = self._device.create_texture(
++            type=spy.TextureType.texture_2d, format=spy.Format.r16_unorm,
++            width=depth.shape[1], height=depth.shape[0],
++            usage=spy.TextureUsage.shader_resource, label="depth_target")
++        texture.copy_from_numpy(np.ascontiguousarray(depth))
++        return texture
++
++    def select(self, target: spy.Texture | None) -> None:
++        """The map the next loss compares against; None for a view that has none."""
++        self.active = self._empty if target is None else target
++
++    def record(self, stbn_kwargs: dict) -> None:
++        """Must follow the image loss: it adds to the alpha gradient that loss writes."""
++        r, raster = self._r, self._raster
++        dims = spy.uint2(self._width, self._height)
++        images = dict(output_image=raster.output_image, output_depth=raster.output_depth,
++                      depth_target=self.active)
++        with self._marker_group("depth_loss"):
++            for centred in (0, 1):
++                self._dispatch(self._k.depth_rows, "depth_rows",
++                    thread_count=[self._height, 1, 1], **images,
++                    depth_stats=r.stats.storage, depth_rows=r.rows.storage,
++                    frame_dim=dims, centred=centred)
++                self._dispatch(self._k.depth_reduce, "depth_reduce",
++                    thread_count=[1, 1, 1],
++                    depth_rows=r.rows.storage, depth_stats=r.stats.storage,
++                    rows=self._height, centred=centred)
++            self._dispatch(self._k.depth_grad, "depth_grad",
++                thread_count=[self._width, self._height, 1], **images,
++                depth_stats=r.stats.storage,
++                dL_dC=self._image_gradient, dL_dD=r.gradient,
++                frame_dim=dims,
++                # Sum-over-pixels convention, like the image loss.
++                weight=self.weight * self._width * self._height,
++                **stbn_kwargs)
++
++    def read_statistics(self) -> tuple[int, float]:
++        """Pixels compared in the last recorded loss, and their correlation (0 if undefined)."""
++        stats = self._r.stats.to_numpy().view(np.float32)
++        return int(stats[_STAT_COUNT]), float(stats[_STAT_CORRELATION])
+diff --git a/src/trainer/backend/render/pipeline.py b/src/trainer/backend/render/pipeline.py
+index 7ecba37..56bed7f 100644
+--- a/src/trainer/backend/render/pipeline.py
++++ b/src/trainer/backend/render/pipeline.py
+@@ -27,6 +27,7 @@ from trainer.backend.memory.primitive_io import PrimitiveIO, gaussian_records
+ from trainer.backend.optimize.adam import AdamOptimizer
+ from trainer.backend.optimize.regularization import Regularizer
+ from trainer.backend.render.backward import RasterBackward
++from trainer.backend.render.depth import DepthLoss, depth_supervision_compiled
+ from trainer.backend.render.losses import ImageLoss
+ from trainer.backend.render.mip_filter import MipFilter
+ from trainer.backend.render.ppisp import Ppisp
+@@ -65,11 +66,12 @@ def default_sort_pairs(max_splats: int, viewer_only: bool = False) -> int:
+ def estimate_pipeline_bytes(module: spy.Module, *, max_splats: int, width: int,
+                             height: int, sh_degree: int, structure_aware: bool = False,
+                             viewer_only: bool = False, max_sort_pairs: int | None = None,
+-                            ppisp_view_count: int = 0) -> int:
++                            ppisp_view_count: int = 0, depth_supervision: bool = False) -> int:
+     """Base GPU bytes a pipeline of this shape allocates (no GPU work)."""
+     sizes = {"max_splats": max_splats, "width": width, "height": height,
+              "max_sort_pairs": max_sort_pairs or default_sort_pairs(max_splats, viewer_only),
+-             "sh_rest_floats": sh_rest_coeffs(sh_degree) * 3}
++             "sh_rest_floats": sh_rest_coeffs(sh_degree) * 3,
++             "depth_supervision": depth_supervision}
+     if not viewer_only:
+         sizes["structure_aware"] = structure_aware
+         sizes["ppisp_view_count"] = ppisp_view_count
+@@ -135,6 +137,8 @@ class TrainingPipeline:
+         self._sh_rest_floats = sh_rest_coeffs(self.appearance_config.sh_degree) * 3
+         self._structure_aware = densify_mode == DensificationMode.STRUCTURE_AWARE
+         self._ppisp_views = () if viewer_only else tuple(ppisp_views)
++        # The shaders decide: a session compiled with the define needs the depth resources bound.
++        self.depth_supervision = depth_supervision_compiled(self.slang_session)
+ 
+         self.stbn = (StbnMask.disabled(device) if viewer_only
+                      else StbnMask.for_config(device, self.stbn_config))
+@@ -157,7 +161,8 @@ class TrainingPipeline:
+ 
+     def _allocation_sizes(self) -> dict:
+         sizes = dict(max_splats=self.max_splats, width=self.width, height=self.height,
+-                     max_sort_pairs=self.max_sort_pairs, sh_rest_floats=self._sh_rest_floats)
++                     max_sort_pairs=self.max_sort_pairs, sh_rest_floats=self._sh_rest_floats,
++                     depth_supervision=self.depth_supervision)
+         if not self.viewer_only:
+             sizes["structure_aware"] = self._structure_aware
+             sizes["ppisp_view_count"] = len(self._ppisp_views)
+@@ -189,6 +194,7 @@ class TrainingPipeline:
+         self.simple_densifier = self.structure_densifier = self.morton = None
+         self.removal_pruner = None
+         self.ppisp = None
++        self.depth_loss = None
+         if self.viewer_only:
+             return
+ 
+@@ -197,13 +203,20 @@ class TrainingPipeline:
+                                     self.width, self.height)
+         self.loss = ImageLoss(commands, kernels, resources=b.loss, width=self.width,
+                               height=self.height, config=self.loss_config)
++        if b.depth is not None:
++            self.depth_loss = DepthLoss(
++                self.device, commands, kernels, raster=b.raster, resources=b.depth,
++                image_gradient=b.loss.image_gradient, width=self.width, height=self.height,
++                weight=self.loss_config.depth_weight)
+         if b.ppisp is not None:
+             self.ppisp = Ppisp(commands, kernels, resources=b.ppisp, width=self.width,
+                               height=self.height, views=self._ppisp_views)
+         self.backward = RasterBackward(
+             commands, kernels, rasterizer=self.rasterizer, primitive=b.primitive,
+             raster=b.raster, backward=b.backward, gradients=b.gradients,
+-            image_gradient=b.loss.image_gradient, tracking=b.densification, sh=b.sh,
++            image_gradient=b.loss.image_gradient,
++            depth_gradient=b.depth.gradient if b.depth is not None else None,
++            tracking=b.densification, sh=b.sh,
+             scan=self.scan, capacity=capacity, max_sort_pairs=self.max_sort_pairs,
+             per_splat=self.use_persplat_backward, per_bucket=self.use_flat_bucket_backward,
+             stbn_compacted=self.stbn_config.backward_compacted)
+@@ -328,6 +341,8 @@ class TrainingPipeline:
+         self.loss.record(rendered=self.buffers.raster.output_image if rendered is None else rendered,
+                          target=self.targets.active,
+                          stbn_kwargs=self._stbn_kwargs(contextual))
++        if self.depth_loss is not None:
++            self.depth_loss.record(self._stbn_kwargs(contextual))
+ 
+     def record_backward(self, contextual: IterationContextualVariables) -> None:
+         self.backward.record(contextual, self._stbn_kwargs(contextual))
+diff --git a/src/trainer/backend/render/rasterizer.py b/src/trainer/backend/render/rasterizer.py
+index 64874f6..154406c 100644
+--- a/src/trainer/backend/render/rasterizer.py
++++ b/src/trainer/backend/render/rasterizer.py
+@@ -223,6 +223,10 @@ class Rasterizer(ComputePass):
+             self._scan.scan(n=num_tiles, in_buf=r.bucket_count,
+                             out_buf=r.bucket_offsets, total_buf=r.bucket_offset_total)
+ 
++        depth = {} if r.output_depth is None else {
++            "raster_checkpoints_depth": r.raster_checkpoints_depth.storage,
++            "output_depth": r.output_depth,
++        }
+         with self._marker_group("rasterize"):
+             # One warp per tile, two pixels per lane, two vertically adjacent tiles per workgroup.
+             self._dispatch(k.forward, "forward",
+@@ -237,4 +241,5 @@ class Rasterizer(ComputePass):
+                 raster_checkpoints=r.raster_checkpoints.storage,
+                 output_image=r.output_image,
+                 gaussian_count_per_pixel=r.gaussian_count_per_pixel,
+-                extinction_hardness=contextual.hardness_value)
++                extinction_hardness=contextual.hardness_value,
++                **depth)
+diff --git a/src/trainer/config/config.py b/src/trainer/config/config.py
+index 270be75..c8520bb 100644
+--- a/src/trainer/config/config.py
++++ b/src/trainer/config/config.py
+@@ -57,6 +57,9 @@ class LossConfig:
+     alpha_weight: float = 0.0
+     ssim_weight: float = 0.2
+     l2_weight: float = 0.0
++    # Depth supervision (fork addition): weight of 1 - correlation between the rendered depth
++    # and a per-view depth map, against a per-pixel-mean image loss. 0 = off.
++    depth_weight: float = 0.0
+ 
+ 
+ @dataclass(frozen=True)
+@@ -154,6 +157,8 @@ class ShaderSpecialization:
+     splat_kernel: SplatKernel = SplatKernel.GAUSSIAN
+     splat_profile_power: float = 1.0
+     splat_profile_onset: float = 0.0
++    # The blend carries depth beside color (fork addition); on when the run supervises depth.
++    depth_supervision: bool = False
+ 
+ 
+ @dataclass(frozen=True)
+diff --git a/src/trainer/config/resolve.py b/src/trainer/config/resolve.py
+index e154ae2..5fb9838 100644
+--- a/src/trainer/config/resolve.py
++++ b/src/trainer/config/resolve.py
+@@ -44,9 +44,15 @@ def shader_specialization(args: argparse.Namespace) -> ShaderSpecialization:
+         splat_kernel=SplatKernel(args.splat_kernel),
+         splat_profile_power=float(args.splat_profile_power),
+         splat_profile_onset=float(args.splat_profile_onset),
++        depth_supervision=depth_weight(args) > 0.0,
+     )
+ 
+ 
++def depth_weight(args: argparse.Namespace) -> float:
++    """--depth-weight, 0 for argument sets built without it (hub runs, older configs)."""
++    return float(getattr(args, "depth_weight", 0.0) or 0.0)
++
++
+ @dataclass(frozen=True)
+ class RunConfig:
+     """Every config object of one run, resolved from its arguments and scene extent."""
+@@ -158,10 +164,10 @@ def _loss_and_lrs(args: argparse.Namespace,
+               f"lambda_ssim={args.lambda_ssim}, scale_lr=0.01, rot_lr=0.002, "
+               f"opacity_lr=0.05, sh0_lr=0.0025")
+         return (LossConfig(alpha_weight=args.w_alpha, ssim_weight=args.lambda_ssim,
+-                           l2_weight=args.sad_lambda_l2),
++                           l2_weight=args.sad_lambda_l2, depth_weight=depth_weight(args)),
+                 AdamLRs(scale=0.01, rot=0.002, opacity=0.05, color=0.0025))
+     return (LossConfig(alpha_weight=args.w_alpha, ssim_weight=args.lambda_ssim,
+-                       l2_weight=args.lambda_l2),
++                       l2_weight=args.lambda_l2, depth_weight=depth_weight(args)),
+             AdamLRs())
+ 
+ 
+diff --git a/src/trainer/config/validation.py b/src/trainer/config/validation.py
+index b2f7993..231bf2c 100644
+--- a/src/trainer/config/validation.py
++++ b/src/trainer/config/validation.py
+@@ -86,6 +86,12 @@ def validate_training_config(args: argparse.Namespace, *, n_cams: int, n_train:
+         if args.stbn_source == "file" and not args.stbn_file:
+             raise ConfigError("--stbn-source file requires --stbn-file <path.npy>.")
+ 
++    depth = float(getattr(args, "depth_weight", 0.0) or 0.0)
++    if depth < 0.0:
++        raise ConfigError(f"--depth-weight must be >= 0 (0 = off), got {depth}.")
++    if depth > 0.0 and not getattr(args, "depth_dir", None):
++        raise ConfigError("--depth-weight needs --depth-dir, the folder of per-image depth maps.")
++
+     stride = max(args.eval_holdout_stride, 1)
+     if n_train < 1:
+         raise ConfigError(
+diff --git a/src/trainer/data/depth.py b/src/trainer/data/depth.py
+new file mode 100644
+index 0000000..0eacdcc
+--- /dev/null
++++ b/src/trainer/data/depth.py
+@@ -0,0 +1,40 @@
++"""Per-view depth maps for depth supervision (fork addition, not in upstream perf-gs)."""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++import numpy as np
++
++
++def depth_map_path(depth_dir: Path, image_name: str) -> Path:
++    """Where a training image's depth map is looked for: its name with a .png extension."""
++    return depth_dir / Path(image_name).with_suffix(".png").name
++
++
++def load_depth_map(path: Path, width: int, height: int) -> np.ndarray | None:
++    """A depth map as uint16 with 0 = no value, at most ``(height, width)``, or None if there is
++    no file.
++
++    Values are linear depth at any scale and shift: the loss is a correlation, and a map with
++    fewer than 16 bits is stretched to the full range. A map smaller than the training frame is
++    kept as it is (the loss reads it by proportion); a larger one is shrunk to the frame, taking
++    the nearest pixel, so a hole stays a hole instead of bleeding into its neighbours as a
++    shallow depth.
++    """
++    import cv2
++    if not path.is_file():
++        return None
++    # cv2.imread uses the ANSI file API on Windows; decode the bytes for non-code-page paths.
++    array = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
++    if array is None:
++        raise OSError(f"failed to decode depth map: {path}")
++    if array.ndim != 2:
++        raise OSError(f"depth map is not single-channel ({array.shape[2]} channels): {path}")
++    if array.dtype == np.uint8:
++        array = array.astype(np.uint16) * 257
++    elif array.dtype != np.uint16:
++        raise OSError(f"depth map is {array.dtype}, expected 8- or 16-bit integers: {path}")
++    if array.shape[1] > width or array.shape[0] > height:
++        array = cv2.resize(array, (width, height), interpolation=cv2.INTER_NEAREST)
++    return np.ascontiguousarray(array)
+diff --git a/src/trainer/frontend/app.py b/src/trainer/frontend/app.py
+index bd420f7..90fa656 100644
+--- a/src/trainer/frontend/app.py
++++ b/src/trainer/frontend/app.py
+@@ -21,6 +21,7 @@ import slangpy as spy
+ from trainer.backend.densify.structure_tensor import StructureTensor
+ from trainer.backend.memory.budget import GIB, allocated_bytes, available_bytes, fit_capacity
+ from trainer.backend.platform import query_video_memory
++from trainer.backend.render.depth import depth_supervision_compiled
+ from trainer.backend.render.pipeline import (
+     TrainingPipeline,
+     _module_for_reflection,
+@@ -33,7 +34,8 @@ from trainer.config.config import (
+ )
+ from trainer.config.config_types import DensificationMode, LearningRateRecipe
+ from trainer.config.resolve import RunConfig, shader_specialization
+-from trainer.config.validation import validate_training_config
++from trainer.config.validation import ConfigError, validate_training_config
++from trainer.data.depth import depth_map_path, load_depth_map
+ from trainer.data.parallel import map_ordered
+ from trainer.data.targets import TargetDataset
+ from trainer.frontend.cli import parse_args
+@@ -137,6 +139,7 @@ class TrainingApplication:
+         self.error_log: ErrorLog | None = None
+         self.target_textures: dict[int, Any] = {}
+         self.structure_textures: dict[int, Any] = {}
++        self.depth_textures: dict[int, Any] = {}
+         self._stream_targets = False
+         self._memory_summary: dict = {}
+         self.learning_rate_schedule: LearningRateSchedule | None = None
+@@ -260,6 +263,7 @@ class TrainingApplication:
+         self.targets = None
+         self.target_textures = {}
+         self.structure_textures = {}
++        self.depth_textures = {}
+         self.scene_context = None
+         self.config = None              # re-resolved by _prepare_scene
+         self.profiler = None            # already closed by _run_training_and_post
+@@ -433,10 +437,16 @@ class TrainingApplication:
+             len(scene.train_indices) * scene.width * scene.height
+             * (4 + (8 if structure else 0)))
+         ppisp_view_count = len(scene.train_indices) if self._config.ppisp else 0
++        depth = depth_supervision_compiled(session)
++        if depth:
++            # Depth maps stay on the GPU whatever the image residency: at most the frame's
++            # size each, 16 bits a pixel (a smaller map is kept at its own size).
++            target_bytes += len(scene.train_indices) * scene.width * scene.height * 2
+ 
+         def cost(capacity: int) -> int:
+             shape = {"max_splats": capacity, "width": scene.width,
+-                     "height": scene.height, "sh_degree": args.sh_degree}
++                     "height": scene.height, "sh_degree": args.sh_degree,
++                     "depth_supervision": depth}
+             total = estimate_pipeline_bytes(
+                 module, structure_aware=structure, max_sort_pairs=args.max_sort_pairs,
+                 ppisp_view_count=ppisp_view_count, **shape)
+@@ -492,6 +502,36 @@ class TrainingApplication:
+             }
+ 
+         self.structure_textures = self._structure_fields()
++        self.depth_textures = self._depth_targets()
++
++    def _depth_targets(self) -> dict[int, Any]:
++        """The depth map of each training view that has one in --depth-dir, on the GPU."""
++        directory = getattr(self.args, "depth_dir", None)
++        if not directory:
++            return {}
++        depth_loss = self._pipeline.depth_loss
++        if depth_loss is None or depth_loss.weight <= 0.0:
++            return {}
++        scene = self._sceneContext
++        images = scene.colmapScene.images
++        started = time.time()
++        maps = map_ordered(
++            lambda index: load_depth_map(
++                depth_map_path(Path(directory), images[index].image_name),
++                scene.width, scene.height),
++            scene.train_indices)
++        loaded = {index: depth for index, depth in zip(scene.train_indices, maps)
++                  if depth is not None}
++        textures = {index: depth_loss.create_target(depth) for index, depth in loaded.items()}
++        if not textures:
++            raise ConfigError(
++                f"--depth-dir {directory}: no depth map is named after a training image "
++                f"(looked for {depth_map_path(Path(directory), images[scene.train_indices[0]].image_name).name})")
++        size = sum(depth.size for depth in loaded.values()) * 2
++        print(f"[depth] {len(textures)} of {len(scene.train_indices)} training views have a "
++              f"depth map ({size / 1024**3:.2f} GiB on GPU); weight {depth_loss.weight:g}; "
++              f"loaded in {time.time() - started:.1f}s", flush=True)
++        return textures
+ 
+     def _structure_fields(self) -> dict[int, Any]:
+         """Structure-tensor field of each training view, built from its target.
+@@ -598,6 +638,7 @@ class TrainingApplication:
+             config=self._config,
+             target_textures=self.target_textures,
+             structure_textures=self.structure_textures,
++            depth_textures=self.depth_textures,
+             learning_rate_scheduler=self._learning_rate_schedule, # THis should not be an individual attribute
+             extinction_hardness_scheduler=self.extinction_hardness_schedule, # same for this
+             appearance_scheduler=self._appearance_schedule,
+@@ -814,6 +855,7 @@ class TrainingLoop:
+         extinction_hardness_scheduler: ExtinctionHardnessSchedule | None = None,
+         appearance_scheduler: AppearanceSchedule | None = None,
+         paths: RunPaths,
++        depth_textures: dict[int, Any] | None = None,
+     ) -> None:
+         self.args = args
+         self.scene = scene
+@@ -824,6 +866,7 @@ class TrainingLoop:
+         self.ppisp_enabled = config.ppisp
+         self.target_textures = target_textures
+         self.structure_textures = structure_textures
++        self.depth_textures = depth_textures or {}
+         self.learning_rates = learning_rate_scheduler
+         self.extinction_hardness_schedule: ExtinctionHardnessSchedule | None = extinction_hardness_scheduler
+         self.appearance_schedule: AppearanceSchedule | None = appearance_scheduler
+@@ -1004,6 +1047,9 @@ class TrainingLoop:
+ 
+     def _prepare_iteration(self, context: IterationContext) -> None:
+         self.runtime.pipeline.targets.select(self.target_textures[context.camera_index])
++        depth_loss = self.runtime.pipeline.depth_loss
++        if depth_loss is not None:
++            depth_loss.select(self.depth_textures.get(context.camera_index))
+ 
+         if context.step_number == 1:
+             print(f"[determinism] iter 1 cam_idx={context.camera_index} (should match across same-seed runs)")
+@@ -1088,6 +1134,12 @@ class TrainingLoop:
+             )
+             if not ok:
+                 return False
++            depth_loss = self.runtime.pipeline.depth_loss
++            if depth_loss is not None and context.camera_index in self.depth_textures:
++                # The statistics of this step's own training view (the render above ran no loss).
++                pixels, correlation = depth_loss.read_statistics()
++                print(f"[depth] iter {context.step_number:6d}  cam {context.camera_index:2d}  "
++                      f"correlation={correlation:.4f} over {pixels:,} pixels", flush=True)
+ 
+         if context.step_number > 1 and context.events.render_all:
+             state = self.runtime.viewer.state
+diff --git a/src/trainer/frontend/cli.py b/src/trainer/frontend/cli.py
+index a10d8ca..538977b 100644
+--- a/src/trainer/frontend/cli.py
++++ b/src/trainer/frontend/cli.py
+@@ -131,6 +131,16 @@ def build_parser() -> argparse.ArgumentParser:
+     parser.add_argument("--scale-reg", type=float, default=RegularizationConfig.scale_weight)
+     parser.add_argument("--w-alpha", type=float, default=LossConfig.alpha_weight,
+                     help="alpha loss weight; set > 0 for RGBA targets (e.g. 1.0)")
++    parser.add_argument("--depth-weight", type=float, default=LossConfig.depth_weight,
++                    help="depth supervision (fork addition): weight of 1 - correlation between "
++                         "the rendered depth and each view's depth map from --depth-dir; "
++                         "0 = off; 0.5 took floating splats down by a quarter to a half on two "
++                         "scenes at no cost in held-out PSNR")
++    parser.add_argument("--depth-dir", default=None,
++                    help="folder of per-image depth maps for --depth-weight: <image name without "
++                         "extension>.png, 16-bit single channel, linear depth at any scale and "
++                         "shift, 0 = no value, in the same frame as the training image. A view "
++                         "without a map trains on its image alone")
+     _shared(parser, "lambda_ssim")
+     _shared(parser, "max_splats")
+     _shared(parser, "final_splat_fraction")
+diff --git a/src/trainer/frontend/factory.py b/src/trainer/frontend/factory.py
+index e62e583..c6ebf2f 100644
+--- a/src/trainer/frontend/factory.py
++++ b/src/trainer/frontend/factory.py
+@@ -39,6 +39,8 @@ def shader_defines(spec: ShaderSpecialization) -> dict[str, str] | None:
+         defines["SPLAT_PROFILE_POWER"] = repr(float(spec.splat_profile_power))
+     if spec.splat_profile_onset != 0.0:
+         defines["SPLAT_PROFILE_ONSET"] = repr(float(spec.splat_profile_onset))
++    if spec.depth_supervision:
++        defines["DEPTH_SUPERVISION"] = "1"
+     return defines or None
+ 
+ 
+diff --git a/tests/test_architecture_boundaries.py b/tests/test_architecture_boundaries.py
+index 2493773..da01107 100644
+--- a/tests/test_architecture_boundaries.py
++++ b/tests/test_architecture_boundaries.py
+@@ -55,7 +55,7 @@ def test_pipeline_configuration_is_responsibility_scoped() -> None:
+     assert tuple(config.CompositorConfig.__dataclass_fields__) == (
+         "extinction_hardness",)
+     assert tuple(config.LossConfig.__dataclass_fields__) == (
+-        "alpha_weight", "ssim_weight", "l2_weight")
++        "alpha_weight", "ssim_weight", "l2_weight", "depth_weight")
+     assert tuple(config.RegularizationConfig.__dataclass_fields__) == (
+         "opacity_weight", "scale_weight")
+ 
+diff --git a/tests/test_blend_weight_pruning.py b/tests/test_blend_weight_pruning.py
+index 09e7b1c..0964b15 100644
+--- a/tests/test_blend_weight_pruning.py
++++ b/tests/test_blend_weight_pruning.py
+@@ -15,12 +15,12 @@ import pytest
+ from _gpu_testkit import get_slang_session
+ from _pipeline_testkit import TestPipeline
+ 
++from trainer.backend.compute.fixed_point import FIXED_POINT_INT32, fixed_point_format
+ from trainer.config.config import DensifyConfig, StructureConfig
+ from trainer.config.config import DensificationProperties, IterationContextualVariables
+ from trainer.data.dataset import simple_camera
+ 
+ SIZE = 32
+-FIXED_SCALE = 65536.0
+ 
+ 
+ def _pipeline(gpu_device) -> TestPipeline:
+@@ -46,7 +46,8 @@ def _alpha(pipeline: TestPipeline, camera, splats: dict) -> np.ndarray:
+ 
+ def _blend_weight(pipeline: TestPipeline, count: int) -> np.ndarray:
+     raw = pipeline.buffers.densification.blend_weight.to_numpy().tobytes()
+-    return np.frombuffer(raw, dtype=np.int64)[:count] / FIXED_SCALE
++    fixed_format = fixed_point_format(pipeline.slang_session)
++    return np.frombuffer(raw, dtype=fixed_format.dtype)[:count] / fixed_format.scale
+ 
+ 
+ def _backward(pipeline: TestPipeline, camera, track: bool) -> None:
+@@ -75,7 +76,10 @@ def test_backward_tracks_the_blend_weight(gpu_device) -> None:
+     _backward(pipeline, camera, track=False)
+ 
+     expected = 2.0 * np.array([front.sum(), (back * (1.0 - front)).sum(), 0.0])
+-    np.testing.assert_allclose(_blend_weight(pipeline, 3), expected, rtol=1e-3, atol=1e-3)
++    # 32-bit accumulators add in steps of 1/4096, a pixel at a time.
++    coarse = fixed_point_format(pipeline.slang_session) is FIXED_POINT_INT32
++    np.testing.assert_allclose(_blend_weight(pipeline, 3), expected,
++                               rtol=1e-2 if coarse else 1e-3, atol=1e-3)
+ 
+ 
+ @pytest.mark.parametrize("structure", [False, True], ids=["simple", "structure"])
+@@ -91,8 +95,9 @@ def test_densify_prunes_underweight_splats(gpu_device, structure: bool,
+     # Per visible view: 0.5 px (pruned), 2 px (kept), never shown (kept), 50 px.
+     views = np.zeros(pipeline.max_splats, np.uint32)
+     views[:4] = [4, 4, 0, 2]
+-    weight = np.zeros(pipeline.max_splats, np.int64)
+-    weight[:4] = np.array([2.0, 8.0, 0.0, 100.0]) * FIXED_SCALE
++    fixed_format = fixed_point_format(pipeline.slang_session)
++    weight = np.zeros(pipeline.max_splats, fixed_format.dtype)
++    weight[:4] = np.array([2.0, 8.0, 0.0, 100.0]) * fixed_format.scale
+     pipeline.buffers.densification.visibility_count.copy_from_numpy(views)
+     pipeline.buffers.densification.blend_weight.copy_from_numpy(weight)
+ 
+@@ -128,8 +133,13 @@ def test_removal_cost_matches_rendering_without_each_splat(gpu_device) -> None:
+     pipeline.densify_stats.clear()
+     for phase in range(16):
+         pipeline.removal_pruner.record(phase, 1.0)
+-    scores = pipeline.buffers.densification.blend_weight.to_numpy().view(np.int64).reshape(-1)[:3]
+-    np.testing.assert_allclose(scores / 2**30, [*expected, 0], atol=1e-5, rtol=2e-4)
++    # REMOVAL_COST_SCALE in shaders/common/fixed_point.slang, by accumulator width.
++    fixed_format = fixed_point_format(pipeline.slang_session)
++    coarse = fixed_format is FIXED_POINT_INT32
++    scores = pipeline.buffers.densification.blend_weight.to_numpy().view(
++        fixed_format.dtype).reshape(-1)[:3]
++    np.testing.assert_allclose(scores / (16384.0 if coarse else 2**30), [*expected, 0],
++                               atol=2e-2 if coarse else 1e-5, rtol=5e-3 if coarse else 2e-4)
+ 
+     stats = pipeline.removal_pruner.prune(2 / 3)
+     assert stats == {"pre_count": 3, "target_count": 2, "final_count": 2, "unobserved_count": 1}
+diff --git a/tests/test_cli_defaults.py b/tests/test_cli_defaults.py
+index cb711d0..8995515 100644
+--- a/tests/test_cli_defaults.py
++++ b/tests/test_cli_defaults.py
+@@ -148,6 +148,9 @@ EXPECTED_DEFAULTS = {
+     "eval_iters": None,
+     "eval_lpips": False,
+     "write_ground_truths": False,
++    # Depth supervision (fork addition) is off unless asked for.
++    "depth_weight": 0.0,
++    "depth_dir": None,
+ }
+ 
+ 
+diff --git a/tests/test_depth_supervision.py b/tests/test_depth_supervision.py
+new file mode 100644
+index 0000000..c5fbf80
+--- /dev/null
++++ b/tests/test_depth_supervision.py
+@@ -0,0 +1,160 @@
++"""Depth supervision (fork addition): the depth render, and its gradients by finite differences.
++
++The loss under test is the image L1 plus weight * pixels * (1 - r), r the Pearson correlation
++between the rendered expected depth and a depth map over the pixels that have both.
++"""
++
++from __future__ import annotations
++
++import numpy as np
++import pytest
++
++from _gpu_testkit import get_slang_session
++from _pipeline_testkit import TestPipeline
++from test_gradients import finite_difference_mismatches
++from trainer.backend.render.depth import DEPTH_DEFINE
++from trainer.config.config import LossConfig
++from trainer.data.dataset import simple_camera
++
++SIZE = 16
++MIN_COVERAGE = 0.5      # DEPTH_MIN_COVERAGE in shaders/losses/depth_loss.slang
++DEPTH_WEIGHT = 1.0
++
++
++class DepthPipeline(TestPipeline):
++    __test__ = False
++
++    def read_depth(self) -> tuple[np.ndarray, np.ndarray]:
++        """Rendered expected depth and coverage, ``(H, W)`` each."""
++        coverage = self.buffers.raster.output_image.to_numpy()[..., 3].astype(np.float64)
++        blended = self.buffers.raster.output_depth.to_numpy().astype(np.float64)
++        blended = blended.reshape(coverage.shape)
++        return blended / np.maximum(coverage, 1e-12), coverage
++
++    def read_loss(self) -> float:
++        """The image L1 plus the depth term, as the shaders define them."""
++        depth, coverage = self.read_depth()
++        target = self.depth_map.astype(np.float64) / 65535.0
++        both = (target > 0.0) & (coverage >= MIN_COVERAGE)
++        x, y = depth[both], target[both]
++        correlation = np.corrcoef(x, y)[0, 1]
++        return super().read_loss() + DEPTH_WEIGHT * SIZE * SIZE * (1.0 - correlation)
++
++
++def _pipeline(gpu_device) -> DepthPipeline:
++    session = get_slang_session(gpu_device, {DEPTH_DEFINE: "1"})
++    return DepthPipeline(
++        device=gpu_device, width=SIZE, height=SIZE, max_splats=16, slang_session=session,
++        loss_config=LossConfig(ssim_weight=0.0, alpha_weight=0.0, depth_weight=DEPTH_WEIGHT))
++
++
++def _camera():
++    return simple_camera(width=SIZE, height=SIZE, eye=(0.0, 0.0, 0.0), target=(0.0, 0.0, 1.0),
++                         up=(0.0, 1.0, 0.0), fovy_degrees=60.0)
++
++
++def _scene() -> dict:
++    """Three splats at different depths in front of a wide backdrop, so every pixel is covered
++    well past the coverage threshold and no pixel joins or leaves the loss under a small nudge."""
++    return {
++        "means": np.array([[0.0, 0.0, 3.0], [0.2, 0.1, 2.5], [-0.15, -0.1, 2.0],
++                           [0.0, 0.0, 6.0]], dtype=np.float32),
++        "log_scales": np.log(np.array([[0.3, 0.3, 0.3], [0.2, 0.2, 0.2], [0.25, 0.25, 0.25],
++                                       [6.0, 6.0, 0.5]], dtype=np.float32)),
++        "rot_quats": np.array([[1.0, 0.0, 0.0, 0.0], [0.9659, 0.0, 0.2588, 0.0],
++                               [0.9239, 0.0, 0.0, 0.3827], [1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
++        "opacities": np.array([0.8, 0.6, 0.7, 0.9], dtype=np.float32),
++        "color_logits": np.array([[1.5, -1.5, -1.5], [-1.5, 1.5, -1.5], [-1.5, -1.5, 1.5],
++                                  [0.0, 0.0, 0.0]], dtype=np.float32),
++    }
++
++
++def _depth_map() -> np.ndarray:
++    """A slope with a dip, deliberately unlike the scene, and a strip with no value."""
++    rows, columns = np.mgrid[0:SIZE, 0:SIZE].astype(np.float64)
++    depth = 0.3 + 0.03 * columns + 0.01 * rows - 0.2 * np.exp(
++        -((columns - 5.0) ** 2 + (rows - 9.0) ** 2) / 8.0)
++    depth_map = np.round(depth * 65535.0).astype(np.uint16)
++    depth_map[:, 13:] = 0
++    return depth_map
++
++
++def _prepare(gpu_device) -> DepthPipeline:
++    pipeline = _pipeline(gpu_device)
++    pipeline.targets.set_image(np.ones((SIZE, SIZE, 3), dtype=np.float32))
++    pipeline.depth_map = _depth_map()
++    pipeline.depth_loss.select(pipeline.depth_loss.create_target(pipeline.depth_map))
++    return pipeline
++
++
++def test_depth_render_is_the_blended_view_depth(gpu_device) -> None:
++    pipeline = _prepare(gpu_device)
++    scene = _scene()
++    pipeline.set_primitive_from_numpy(**scene)
++    pipeline.forward_and_loss(_camera())
++    pipeline.runtime.wait_for_idle()
++    depth, coverage = pipeline.read_depth()
++    assert coverage.min() >= MIN_COVERAGE
++    # Every pixel's expected depth lies between the nearest and the farthest splat.
++    assert depth.min() >= 2.0 - 1e-3 and depth.max() <= 6.0 + 1e-3
++    # A corner sees the backdrop alone, the centre is pulled forward by the splats over it.
++    assert depth[0, 0] == pytest.approx(6.0, abs=1e-3)
++    assert depth[SIZE // 2, SIZE // 2] < 4.5
++
++
++def test_depth_statistics_match_numpy(gpu_device) -> None:
++    pipeline = _prepare(gpu_device)
++    pipeline.set_primitive_from_numpy(**_scene())
++    pipeline.forward_and_loss(_camera())
++    pipeline.runtime.wait_for_idle()
++    depth, coverage = pipeline.read_depth()
++    target = pipeline.depth_map.astype(np.float64) / 65535.0
++    both = (target > 0.0) & (coverage >= MIN_COVERAGE)
++    count, correlation = pipeline.depth_loss.read_statistics()
++    assert count == int(both.sum()) == SIZE * 13
++    assert correlation == pytest.approx(np.corrcoef(depth[both], target[both])[0, 1], abs=1e-4)
++
++
++def test_a_smaller_map_is_read_by_proportion(gpu_device) -> None:
++    """A half-size map gives the statistics of that map with each texel repeated."""
++    pipeline = _prepare(gpu_device)
++    half = _depth_map()[::2, ::2].copy()
++    pipeline.depth_loss.select(pipeline.depth_loss.create_target(half))
++    pipeline.set_primitive_from_numpy(**_scene())
++    pipeline.forward_and_loss(_camera())
++    pipeline.runtime.wait_for_idle()
++    depth, coverage = pipeline.read_depth()
++    target = np.repeat(np.repeat(half, 2, axis=0), 2, axis=1).astype(np.float64) / 65535.0
++    both = (target > 0.0) & (coverage >= MIN_COVERAGE)
++    count, correlation = pipeline.depth_loss.read_statistics()
++    assert count == int(both.sum())
++    assert correlation == pytest.approx(np.corrcoef(depth[both], target[both])[0, 1], abs=1e-4)
++
++
++def test_depth_gradients_finite_difference(gpu_device) -> None:
++    pipeline = _prepare(gpu_device)
++    mismatches = finite_difference_mismatches(pipeline, _camera(), _scene())
++    if mismatches:
++        pytest.fail(f"{len(mismatches)} gradient mismatches:\n" + "\n".join(mismatches))
++
++
++def test_a_view_without_a_map_trains_on_the_image_alone(gpu_device) -> None:
++    """The same gradients as a pipeline compiled without depth."""
++    scene, camera = _scene(), _camera()
++    target = np.ones((SIZE, SIZE, 3), dtype=np.float32)
++
++    def gradients(pipeline: TestPipeline) -> dict[str, np.ndarray]:
++        pipeline.targets.set_image(target)
++        pipeline.set_primitive_from_numpy(**scene)
++        pipeline.forward_and_loss(camera)
++        pipeline.optimizer.zero_grad()
++        pipeline.run_backward()
++        return pipeline.read_gradients()
++
++    with_depth = _pipeline(gpu_device)
++    with_depth.depth_loss.select(None)
++    plain = TestPipeline(device=gpu_device, width=SIZE, height=SIZE, max_splats=16,
++                         loss_config=LossConfig(ssim_weight=0.0, alpha_weight=0.0))
++    expected, got = gradients(plain), gradients(with_depth)
++    for name, values in expected.items():
++        np.testing.assert_array_equal(got[name], values, err_msg=name)
+diff --git a/tests/test_disk_primitive.py b/tests/test_disk_primitive.py
+index 555e4e2..4c9e15b 100644
+--- a/tests/test_disk_primitive.py
++++ b/tests/test_disk_primitive.py
+@@ -18,10 +18,10 @@ import numpy as np
+ import slangpy as spy
+ 
+ from trainer.backend.compute.device import SHADERS_DIR
++from trainer.backend.compute.fixed_point import fixed_point_format
+ 
+ DISK_SHADER = SHADERS_DIR / "primitives" / "disk" / "vertical.slang"
+ CHANNELS = 7
+-FIXED_SCALE = 65536.0
+ 
+ 
+ def _kernel(device, entry: str):
+@@ -176,11 +176,14 @@ def test_disk_generic_adam_matches_numpy(gpu_device) -> None:
+     primitive_buffer = _primitive_buffer(device, rows)
+     count_buffer = _buffer(device, "uint", (1,), np.array([count], dtype=np.uint32))
+ 
+-    raw_gradients = np.zeros((CHANNELS, stride), dtype=np.int64)
++    fixed_format = fixed_point_format(device)   # 32-bit where the device lacks 64-bit atomics
++    raw_gradients = np.zeros((CHANNELS, stride), dtype=fixed_format.dtype)
+     for channel in range(CHANNELS):
+         raw_gradients[channel, :count] = np.round(
+-            (0.2 + channel * 0.1 + np.arange(count) * 0.05) * FIXED_SCALE).astype(np.int64)
+-    gradient_buffer = _buffer(device, "int64_t", (CHANNELS * stride,), raw_gradients.reshape(-1))
++            (0.2 + channel * 0.1 + np.arange(count) * 0.05) * fixed_format.scale
++        ).astype(fixed_format.dtype)
++    gradient_buffer = _buffer(device, fixed_format.buffer_dtype, (CHANNELS * stride,),
++                              raw_gradients.reshape(-1))
+     moment1 = _buffer(device, "float", (CHANNELS * stride,), np.zeros(CHANNELS * stride, np.float32))
+     moment2 = _buffer(device, "float", (CHANNELS * stride,), np.zeros(CHANNELS * stride, np.float32))
+     rates = np.array([1e-3, 1e-3, 3e-3, 2e-2, 5e-3, 5e-3, 5e-3], dtype=np.float32)
+@@ -200,12 +203,13 @@ def test_disk_generic_adam_matches_numpy(gpu_device) -> None:
+     device.wait_for_idle()
+ 
+     got = np.frombuffer(primitive_buffer.to_numpy().tobytes(), dtype=np.float32).reshape(-1, CHANNELS)[:count]
+-    gradients = raw_gradients[:, :count].T.astype(np.float64) / FIXED_SCALE
++    gradients = raw_gradients[:, :count].T.astype(np.float64) / fixed_format.scale
+     expected = rows.astype(np.float64).copy()
+     m = 0.1 * gradients
+     v = 0.001 * gradients * gradients
+     expected -= rates * (m / 0.1) / (np.sqrt(v / 0.001) + 1e-8)
+     np.testing.assert_allclose(got, expected, atol=2e-5, rtol=2e-5)
+ 
+-    cleared = np.frombuffer(gradient_buffer.to_numpy().tobytes(), dtype=np.int64).reshape(CHANNELS, stride)
++    cleared = np.frombuffer(gradient_buffer.to_numpy().tobytes(),
++                            dtype=fixed_format.dtype).reshape(CHANNELS, stride)
+     assert np.all(cleared[:, :count] == 0)
+diff --git a/tests/test_optimizer.py b/tests/test_optimizer.py
+index 6c0a66b..c641d84 100644
+--- a/tests/test_optimizer.py
++++ b/tests/test_optimizer.py
+@@ -17,6 +17,7 @@ from __future__ import annotations
+ import numpy as np
+ 
+ from _pipeline_testkit import TestPipeline
++from trainer.backend.compute.fixed_point import fixed_point_format
+ from trainer.config.config import LossConfig
+ from trainer.backend.memory.buffers import GRAD_SCALAR_COMPONENTS
+ from trainer.backend.optimize.adam import AdamOptimizer
+@@ -26,7 +27,6 @@ from trainer.backend.optimize.adam import AdamOptimizer
+ BETA1 = 0.9
+ BETA2 = 0.999
+ EPS = 1e-8
+-FIXED_SCALE = 65536.0
+ 
+ # Packed Gaussian3D channel index -> LR group, in GRAD_SCALAR_COMPONENTS (SoA)
+ # order. The 14 gradient buffers and both AoS moments follow this order.
+@@ -96,12 +96,13 @@ def test_adam_step_matches_reference(gpu_device) -> None:
+     # mis-wiring (swapped m/v, wrong LR, wrong param slot) shows as a mismatch.
+     rng = np.random.default_rng(1234)
+     grad_raw = {}
++    fixed_format = fixed_point_format(p.slang_session)   # 32-bit where the device lacks 64-bit atomics
+     for ci, name in enumerate(GRAD_SCALAR_COMPONENTS):
+         vals = (0.5 + 0.13 * ci) + 0.37 * np.arange(N) + rng.uniform(-0.1, 0.1, N)
+-        fixed = np.zeros(max_splats, dtype=np.int64)
+-        fixed[:N] = np.round(vals * FIXED_SCALE).astype(np.int64)
++        fixed = np.zeros(max_splats, dtype=fixed_format.dtype)
++        fixed[:N] = np.round(vals * fixed_format.scale).astype(fixed_format.dtype)
+         p.buffers.gradients.params[name].copy_from_numpy(fixed)
+-        grad_raw[name] = fixed[:N].astype(np.float64) / FIXED_SCALE
++        grad_raw[name] = fixed[:N].astype(np.float64) / fixed_format.scale
+ 
+     lr = dict(mean=1e-3, scale=5e-3, rot=2e-3, opacity=5e-2, color=2.5e-3)
+     bc1 = 1.0 - BETA1 ** 5
+@@ -155,5 +156,5 @@ def test_adam_step_matches_reference(gpu_device) -> None:
+     # Adam must zero the grad accumulators for the next iteration.
+     for name in GRAD_SCALAR_COMPONENTS:
+         raw = np.frombuffer(p.buffers.gradients.params[name].to_numpy().tobytes(),
+-                            dtype=np.int64)
++                            dtype=fixed_format.dtype)
+         assert np.all(raw[:N] == 0), f"grad buffer {name} not zeroed after Adam"
+diff --git a/tests/test_regularization.py b/tests/test_regularization.py
+index cf707a8..b04edd1 100644
+--- a/tests/test_regularization.py
++++ b/tests/test_regularization.py
+@@ -18,6 +18,7 @@ from __future__ import annotations
+ import numpy as np
+ 
+ from _pipeline_testkit import TestPipeline
++from trainer.backend.compute.fixed_point import fixed_point_format
+ from trainer.config.config import LossConfig, RegularizationConfig
+ 
+ 
+@@ -60,8 +61,10 @@ def test_opacity_reg_gradient(gpu_device):
+     prob = scene["opacities"].astype(np.float64)
+     expected = W_OPACITY * prob * (1.0 - prob) / n
+ 
+-    # Fixed-point (2^16) + float; generous abs floor for the tiny magnitudes.
+-    np.testing.assert_allclose(grad_opacity[:n], expected, rtol=1e-2, atol=1e-5)
++    # Fixed-point + float. toFixed truncates, so a gradient is short by up to one
++    # step of the accumulator: 1/65536 with 64-bit atomics, 1/4096 without.
++    step = 1.0 / fixed_point_format(p.slang_session).scale
++    np.testing.assert_allclose(grad_opacity[:n], expected, rtol=1e-2, atol=step)
+ 
+     # Sign sanity: reg gradient is POSITIVE (pushes logit down -> opacity -> 0).
+     assert np.all(grad_opacity[:n] > 0.0), "opacity reg gradient must be positive"
+diff --git a/tests/test_structure_densify.py b/tests/test_structure_densify.py
+index 3f0ca59..761d935 100644
+--- a/tests/test_structure_densify.py
++++ b/tests/test_structure_densify.py
+@@ -17,6 +17,7 @@ import numpy as np
+ import pytest
+ 
+ from _pipeline_testkit import TestPipeline
++from trainer.backend.compute.fixed_point import fixed_point_format
+ from trainer.config.config import DensifyConfig, StructureConfig
+ from trainer.data.dataset import simple_camera
+ 
+@@ -72,13 +73,14 @@ def _set_eta(p: TestPipeline, idx: int, *, n_total: int,
+     for ax, key in enumerate(("max_x", "max_y", "max_z")):
+         w(b.eta.components[key], int(eta_max[ax] * 65536.0))
+ 
+-    # is_grad_high signal: avg_grad = (mag/65536)/vis, compared against the
++    # is_grad_high signal: avg_grad = (mag/scale)/vis, compared against the
+     # convention-scaled floor grad_threshold*W*H*3 (~0.12 at 64x64). Set vis=1
+     # and a mag comfortably above it (or at zero, below).
+     vis = 1
+-    mag = int(1.0 * 65536.0) if grad_high else 0  # avg_grad = 1.0 (>> ~0.12 floor), or 0
++    fixed_format = fixed_point_format(p.slang_session)   # 32-bit where the device lacks 64-bit atomics
++    mag = int(1.0 * fixed_format.scale) if grad_high else 0  # avg_grad = 1.0 (>> ~0.12 floor), or 0
+     w(b.densification.visibility_count, vis)
+-    a = np.zeros(N, dtype=np.int64)
++    a = np.zeros(N, dtype=fixed_format.dtype)
+     a[idx] = mag
+     b.densification.grad_mean_2d_mag.copy_from_numpy(a)
+ 
+@@ -299,7 +301,9 @@ def test_candidate_compaction_partial_wave_and_reuse(gpu_device) -> None:
+     for axis in ("max_x", "max_y", "max_z"):
+         b.eta.components[axis].copy_from_numpy(total * 65536)
+     b.densification.visibility_count.copy_from_numpy((total > 0).astype(np.uint32))
+-    b.densification.grad_mean_2d_mag.copy_from_numpy((total > 0).astype(np.int64) * 65536)
++    fixed_format = fixed_point_format(p.slang_session)
++    b.densification.grad_mean_2d_mag.copy_from_numpy(
++        (total > 0).astype(fixed_format.dtype) * int(fixed_format.scale))
+     p.structure_densifier.densify(StructureConfig(dense_scale=0.2))
+     assert _count(p) == 514
+     assert int(b.structure.children_sum.to_numpy()[0]) == n
+@@ -481,7 +485,8 @@ def test_scoring_kernel_flags_large_gaussian(gpu_device) -> None:
+         # grad so the test isolates the eta/frequency behaviour.
+         N = p.max_splats
+         p.buffers.densification.visibility_count.copy_from_numpy(np.ones(N, dtype=np.uint32))
+-        mag = np.full(N, int(1.0 * 65536.0), dtype=np.int64)
++        fixed_format = fixed_point_format(p.slang_session)
++        mag = np.full(N, int(1.0 * fixed_format.scale), dtype=fixed_format.dtype)
+         p.buffers.densification.grad_mean_2d_mag.copy_from_numpy(mag)
+ 
+     # Large gaussian -> big projected extent -> eta > 1 -> should split.
+@@ -584,13 +589,14 @@ def test_eta_carried_through_filler_densify(gpu_device) -> None:
+     wbuf(p.buffers.eta.components["max_z"], [120, 220, 320, 420])
+ 
+     # Grad/visibility signal driving the KEEP/CLONE/SPLIT decision. avg_grad =
+-    # (mag/65536)/vis; the internal floor is grad_thresh * W*H*3 = 0.0002 *
++    # (mag/scale)/vis; the internal floor is grad_thresh * W*H*3 = 0.0002 *
+     # 64*64*3 = ~2.46. Give idx 1,2 avg_grad = 5.0 (>> floor) and idx 0 zero
+     # grad (-> KEEP). vis=1 for all live slots.
+     vis = np.zeros(N, dtype=np.uint32); vis[:4] = 1
+     p.buffers.densification.visibility_count.copy_from_numpy(vis)
+-    mag = np.zeros(N, dtype=np.int64)
+-    mag[1] = mag[2] = int(5.0 * 65536.0)   # avg_grad = 5.0 >> ~2.46 floor
++    fixed_format = fixed_point_format(p.slang_session)
++    mag = np.zeros(N, dtype=fixed_format.dtype)
++    mag[1] = mag[2] = int(5.0 * fixed_format.scale)   # avg_grad = 5.0 >> ~2.46 floor
+     mag[0] = mag[3] = 0                     # KEEP / (PRUNE decided by opacity)
+     p.buffers.densification.grad_mean_2d_mag.copy_from_numpy(mag)
+ 
+diff --git a/tests/test_training_application.py b/tests/test_training_application.py
+index b2f7a91..6830ec6 100644
+--- a/tests/test_training_application.py
++++ b/tests/test_training_application.py
+@@ -119,11 +119,14 @@ def test_fixed_point_format_follows_device_atomic_int64_capability(monkeypatch)
+     vk_32 = fake_device("Vulkan", set())
+     dx_64 = fake_device("D3D12", {spy.Feature.sm_6_6, spy.Feature.int64})
+     dx_32 = fake_device("D3D12", {spy.Feature.int64})
++    # What a D3D12 device reports without the Agility SDK: the atomics, but no Shader Model 6.6.
++    dx_65 = fake_device("D3D12", {spy.Feature.atomic_int64, spy.Feature.int64})
+ 
+     assert supports_int64_atomics(vk_64) and fixed_point_format(vk_64) is FIXED_POINT_INT64
+     assert not supports_int64_atomics(vk_32) and fixed_point_format(vk_32) is FIXED_POINT_INT32
+     assert supports_int64_atomics(dx_64) and fixed_point_format(dx_64) is FIXED_POINT_INT64
+     assert not supports_int64_atomics(dx_32) and fixed_point_format(dx_32) is FIXED_POINT_INT32
++    assert not supports_int64_atomics(dx_65) and fixed_point_format(dx_65) is FIXED_POINT_INT32
+ 
+     opens: list[dict[str, str] | None] = []
+ 

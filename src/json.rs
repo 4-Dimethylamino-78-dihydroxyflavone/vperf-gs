@@ -61,6 +61,7 @@ pub fn report(s: &Scene, divisor: u32, train: (u64, u64), budget: u64, seed: Opt
     field("camera_models", format!("{{{models}}}"));
     field("points", s.model.points.map(|n| n.to_string()).unwrap_or_else(|| "null".into()));
     field("dense_points", s.dense.as_ref().map(|c| c.count.to_string()).unwrap_or_else(|| "null".into()));
+    field("depth_maps", s.depths.as_ref().map(|(_, n)| n.to_string()).unwrap_or_else(|| "null".into()));
     // The cloud the splats start from, when it is not the model's own points, and how many of it.
     field("seed_cloud", seed.map(|(c, _)| path(&c.path)).unwrap_or_else(|| "null".into()));
     field("seed_points", seed.map(|(_, n)| n).or(s.model.points).map(|n| n.to_string()).unwrap_or_else(|| "null".into()));

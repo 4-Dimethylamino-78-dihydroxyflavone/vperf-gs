@@ -56,6 +56,9 @@ pub struct Scene {
     pub lens: Lens,
     /// A dense cloud the dataset carries beside its model (Spirula Studio's dense/roma.ply).
     pub dense: Option<Cloud>,
+    /// The folder of per-view depth maps the dataset carries (Spirula Studio's depths/),
+    /// and how many of the views have one.
+    pub depths: Option<(PathBuf, usize)>,
     pub notes: Vec<String>,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
@@ -152,6 +155,7 @@ pub fn inspect(input: &Path, images: Option<&Path>) -> Result<Scene, String> {
         size: (0, 0),
         lens: Lens::Pinhole,
         dense: None,
+        depths: None,
         notes: Vec::new(),
         warnings: Vec::new(),
         errors: Vec::new(),
@@ -283,13 +287,18 @@ fn check(s: &mut Scene, root: &Path) {
     if root.join("masks").is_dir() {
         s.notes.push("masks/ is not read: this trainer only knows an image's own alpha channel".into());
     }
-    // Spirula Studio keeps a copy of its current dense cloud here, in the model's own frame.
-    let dense = root.join("dense").join("roma.ply");
-    if dense.is_file() {
+    if let Some(dense) = dense_cloud(&root.join("dense")) {
         match ply::open(&dense) {
             Ok(c) if c.count > 0 => s.dense = Some(c),
-            Ok(_) => s.notes.push("dense/roma.ply holds no points and is not used".into()),
+            Ok(_) => s.notes.push(format!("dense/{} holds no points and is not used", dense.file_name().unwrap_or_default().to_string_lossy())),
             Err(e) => s.warnings.push(format!("the dense cloud is not used: {e}")),
+        }
+    }
+    let depths = root.join("depths");
+    if depths.is_dir() {
+        let maps = s.model.images.iter().filter(|im| depth_map(&depths, &im.name).is_file()).count();
+        if maps > 0 {
+            s.depths = Some((depths, maps));
         }
     }
     match (s.model.points, &s.dense) {
@@ -300,9 +309,63 @@ fn check(s: &mut Scene, root: &Path) {
     }
 }
 
+/// Where a view's depth map is: its image's file name with a .png extension,
+/// which is how Spirula Studio writes them and how the trainer looks them up.
+pub fn depth_map(dir: &Path, image_name: &str) -> PathBuf {
+    dir.join(Path::new(image_name).with_extension("png").file_name().unwrap_or_default())
+}
+
+/// The dense cloud Spirula Studio left in a dataset's `dense/`, in the model's
+/// own frame. Older versions keep the current one as `roma.ply`. Newer ones
+/// write each as `<date>_<time>_<preset>.ply` with a `.json` of the same name
+/// that says whether it finished; of those, the latest by name.
+fn dense_cloud(dir: &Path) -> Option<PathBuf> {
+    let current = dir.join("roma.ply");
+    if current.is_file() {
+        return Some(current);
+    }
+    let finished = |ply: &Path| {
+        std::fs::read_to_string(ply.with_extension("json")).is_ok_and(|t| t.split_whitespace().collect::<String>().contains("\"complete\":true"))
+    };
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ply")) && p.is_file() && finished(p))
+        .max_by(|a, b| a.file_name().cmp(&b.file_name()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_depth_map_is_named_after_its_image() {
+        let d = Path::new("depths");
+        assert_eq!(depth_map(d, "IMG_0001.JPG"), d.join("IMG_0001.png"));
+        assert_eq!(depth_map(d, "left/frame.0001.jpeg"), d.join("frame.0001.png"));
+    }
+
+    #[test]
+    fn the_dense_cloud_is_the_current_one_or_the_latest_that_finished() {
+        let d = std::env::temp_dir().join(format!("vperf-gs-dense-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(dense_cloud(&d), None);
+        let put = |name: &str, text: &str| std::fs::write(d.join(name), text).unwrap();
+        put("2026-12-08_032650_custom.ply", "");
+        put("2026-12-08_032650_custom.json", "{\n    \"version\": 3,\n    \"complete\": true\n}");
+        put("2026-12-08_050000_custom.ply", "");
+        put("2026-12-08_050000_custom.json", "{\"complete\": false}");
+        put("2026-12-09_notes.ply", "");
+        assert_eq!(dense_cloud(&d), Some(d.join("2026-12-08_032650_custom.ply")), "not the unfinished one, nor the one with no record");
+        put("2026-12-08_060000_high.ply", "");
+        put("2026-12-08_060000_high.json", "{\"complete\":true}");
+        assert_eq!(dense_cloud(&d), Some(d.join("2026-12-08_060000_high.ply")));
+        put("roma.ply", "");
+        assert_eq!(dense_cloud(&d), Some(d.join("roma.ply")));
+        let _ = std::fs::remove_dir_all(d);
+    }
 
     #[test]
     fn roots() {
