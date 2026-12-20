@@ -10,15 +10,19 @@ macro_rules! say {
 mod args;
 mod colmap;
 mod engine;
+mod fetch;
 mod intake;
 mod json;
 mod lens;
 mod mem;
+mod patch;
 mod plan;
 mod ply;
 mod probe;
 mod reach;
 mod run;
+mod setup;
+mod sha256;
 mod stage;
 mod undistort;
 mod win;
@@ -158,6 +162,27 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         println!("vperf-gs {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if cli.no_fetch {
+        fetch::turn_off();
+    }
+    if cli.fetch {
+        if !setup::SUPPORTED {
+            return Err("--fetch brings programs for 64-bit Windows; the README says how to set the trainer up elsewhere".into());
+        }
+        if cli.plan {
+            setup::list_all();
+            return Ok(());
+        }
+        let home = setup::bring_all()?;
+        if cli.preset.as_deref() == Some("ultrafast") {
+            setup::bring_noise(&home)?;
+        }
+        say!("all of it is in {}", home.display());
+        if fetch::runtime_homes().first() != Some(&home) {
+            say!("note     that is not beside vperf-gs: to take it along, copy it there as a folder named runtime");
+        }
+        return Ok(());
+    }
     let Some(input) = &cli.input else {
         eprint!("{}", args::USAGE);
         return Err(String::new());
@@ -271,7 +296,8 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
     };
     let with_colmap = undistort && own.is_none();
     let exe = std::env::current_exe().map_err(|e| format!("cannot find my own path: {e}"))?;
-    let eng = engine::locate(&cli, exe.parent().unwrap_or(Path::new(".")))?;
+    let mut eng = engine::locate(&cli, exe.parent().unwrap_or(Path::new(".")))?;
+    let (fetch_trainer, fetch_colmap) = (eng.wants_setup(), setup::SUPPORTED && with_colmap && eng.colmap.is_none());
 
     say!("output   {}", out.display());
     let size = if with_colmap {
@@ -291,13 +317,22 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         _ => String::new(),
     };
     say!("train    preset {preset}, 1/{divisor} size ({size}), up to {} splats, {steps}{held}", commas(budget));
+    if let Some(why) = &eng.passed_over {
+        say!("note     {why}: left alone");
+    }
+    // Copied there: the set-up itself goes no deeper than Windows allows.
+    if let Some(dir) = eng.packages.as_deref().and_then(Path::parent).filter(|d| !d.parent().is_none_or(setup::fits)) {
+        say!("warning  {} is too long a path for Windows: the trainer may fail to load its libraries; move vperf-gs and its runtime folder to a shorter one", dir.display());
+    }
     match (&eng.home, &eng.import) {
+        _ if fetch_trainer => say!("engine   none that works here yet"),
         (Some(h), Some(Ok(v))) => say!("engine   {}  (slangpy {v})", h.display()),
         (None, Some(Ok(v))) => say!("engine   installed in python  (slangpy {v})"),
         (Some(h), _) => say!("engine   {}  (does not import)", h.display()),
         (None, _) => say!("engine   not found"),
     }
     match &eng.python {
+        _ if fetch_trainer => {}
         Some(p) => say!("python   {}", p.display()),
         None => say!("python   not found"),
     }
@@ -333,12 +368,27 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         }
         None => false,
     };
-    let missing = engine::missing(&eng, with_colmap);
+    let mut missing = engine::missing(&eng, with_colmap);
+    let set_up = (fetch_trainer || fetch_colmap).then(|| setup::plan_line(fetch_trainer, fetch_colmap));
+    if let Some(Err(why)) = &set_up {
+        missing.push(why.clone());
+    }
+    // The trainer downloads this one itself, and knows nothing of --no-fetch.
+    let no_noise = engine::uses_noise(preset, &cli.extra) && !engine::has_noise(eng.home.as_deref().filter(|_| !fetch_trainer), &out);
+    if no_noise && !fetch::allowed() {
+        missing.push(setup::no_noise());
+    }
     for m in &missing {
         say!("missing  {m}");
     }
     if !missing.is_empty() {
         return Err(format!("{} missing; nothing was run", plural(missing.len(), "thing")));
+    }
+    if let Some(Ok(what)) = &set_up {
+        say!("fetch    {what}");
+    }
+    if no_noise {
+        say!("fetch    NVIDIA's blue-noise table, which this preset uses: 28 MB, downloaded by the trainer when it starts; for non-commercial use only");
     }
     // The dataset's depth maps: used when a weight says so and nothing stands in the way.
     let depth_weight = cli.depth_weight.unwrap_or(plan::DEPTH_WEIGHT);
@@ -346,7 +396,7 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         Some("the dataset has no depths/ folder with a map for any of its views")
     } else if with_colmap {
         Some("COLMAP's undistorter does not take depth maps through the lens (--undistort opencv does, for the lenses it knows)")
-    } else if !eng.home.as_deref().is_some_and(engine::has_depth_loss) {
+    } else if !fetch_trainer && !eng.home.as_deref().is_some_and(engine::has_depth_loss) {
         Some("this trainer has no depth loss; perf-gs-depth.patch, which comes with vperf-gs, adds it (see the README)")
     } else {
         None
@@ -376,6 +426,21 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         eprint!("[vperf-gs] press Enter to train, Ctrl+C to stop ");
         let _ = std::io::stderr().flush();
         let _ = std::io::stdin().lock().read_line(&mut String::new());
+    }
+
+    // What is not here yet, before anything of the run is written.
+    if fetch_trainer || fetch_colmap {
+        let home = setup::home()?;
+        if fetch_trainer {
+            setup::bring_trainer(&home)?;
+        }
+        if fetch_colmap {
+            setup::bring_colmap(&home)?;
+        }
+        eng = engine::locate(&cli, exe.parent().unwrap_or(Path::new(".")))?;
+        if let Some(m) = engine::missing(&eng, with_colmap).first() {
+            return Err(format!("{m}; nothing was run"));
+        }
     }
 
     // Run.
@@ -408,7 +473,7 @@ fn real_main(wait: &mut bool) -> Result<(), String> {
         std::fs::write(&script, undistort::SCRIPT).map_err(|e| format!("cannot write {}: {e}", script.display()))?;
         let maps = depth.as_ref().zip(depth_dir.as_deref()).map(|((_, from, _), to)| (from.as_path(), to));
         undistort::write_job(&scene, cameras, &stage.join("images"), maps, &job)?;
-        runner.stage("undistorting the images", python, &[os(&script), os(&job)], &out, &engine::python_env(eng.home.as_deref()))?;
+        runner.stage("undistorting the images", python, &[os(&script), os(&job)], &out, &eng.python_env())?;
         let with = seeded(stage::write_model(&scene, &stage, Some(cameras), seed)?);
         // Read back what was staged: every image is there and is the size its camera says.
         let flat = intake::inspect(&stage, None)?;
@@ -532,7 +597,7 @@ weight {weight}, {maps} depth maps, read from {}", dir.display()));
     }
     a.extend(cli.extra.iter().map(os));
     // The trainer writes outputs/train/<run> under its working directory.
-    runner.stage("training", python, &a, &out, &engine::python_env(eng.home.as_deref())).map_err(|e| {
+    runner.stage("training", python, &a, &out, &eng.python_env()).map_err(|e| {
         // The trainer names neither cause itself: it aborts on a Vulkan
         // assertion, or OpenCV fails to allocate one image.
         let free = mem::available().map(|f| mem::gib(f.total()));

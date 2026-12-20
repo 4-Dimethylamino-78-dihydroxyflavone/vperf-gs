@@ -19,6 +19,21 @@ $recon = vdvlt C:\Photos\scene -f colmap -y
 $splat = vperf-gs $recon -y
 ```
 
+## On a machine that has nothing
+
+On 64-bit Windows 10 or 11 with a graphics driver, `vperf-gs.exe` alone is enough. Where it finds no working trainer it sets one up on the first run: the plan says so, with the size, before Enter. That is 398 MB to download and 0.6 GB on disk, and another 128 MB and 0.3 GB for COLMAP when a lens needs it. It goes into `runtime/` beside the executable, or `.cache/v-tools` in the user's folder when that cannot be written to or its path is too long (Windows allows 260 characters, which leaves 110 for the executable's folder); nothing is installed, and a Python the machine has is left as it is.
+
+```
+vperf-gs --fetch                   make runtime/ beside the executable complete now, COLMAP too, and exit
+vperf-gs --fetch -p ultrafast      and the noise table only that preset uses (NVIDIA's, for non-commercial use)
+vperf-gs --fetch --plan            only list the files and where each is published
+vperf-gs <dataset> --no-fetch      download nothing: use what is there, or say what is missing (or V_NO_FETCH=1)
+```
+
+After `--fetch`, the executable and its `runtime/` folder copied together need no network on the next machine. It fills that folder even where this machine already has a trainer, a COLMAP or a Python elsewhere; an ordinary run brings only what it needs and does not find, so a folder is not complete because vperf-gs ran in it once. The noise table is in it only after `--fetch -p ultrafast`. Every file but the noise table, which the trainer fetches with its own downloader, is pinned by size and SHA-256. `V_FETCH_FROM` names a folder, or the address of one, to take the files from instead of the network.
+
+Files can also be put into `runtime/` by hand, under the names `--fetch --plan` lists. They are checked like downloaded ones, a damaged one is deleted and fetched again, and with downloading turned off they are used all the same: only what is absent is refused, by name.
+
 ## What it takes
 
 Any folder with a COLMAP model in it. The model is looked for in `sparse/0`, `colmap/sparse/0`, `sparse`, `colmap/sparse`, `colmap` and the folder itself, text or binary; the images in `images/` beside it, or wherever `--images` says.
@@ -46,7 +61,7 @@ It also checks before anything is started, and says what is wrong in one line ea
 
 1. Finds the model and the images, reads both, reports what it found.
 2. Decides the image size, the splat budget, the seed points and the step count, and where the output goes.
-3. Finds the trainer, and COLMAP when a lens needs it, and names anything missing before running.
+3. Finds the trainer, and COLMAP when a lens needs it; says what it will download when they are nowhere, and names anything missing that it cannot.
 4. Compares the memory the system can still hand out with what the run is likely to take.
 5. Stages the scene in `<output>/stage`: the registered images, hard-linked (copied across volumes) or undistorted at the training size, a binary `sparse/0` whose cameras are all PINHOLE, and the dataset's depth maps taken through the same lens when they are used. The dataset itself is never written to.
 6. Measures the staged scene and sets how far the trainer may move a splat in a step ([below](#what-it-decides)).
@@ -81,7 +96,7 @@ A lens with more than half a pixel of distortion is remapped to a pinhole before
 
 A Spirula Studio dataset carries a depth map for each view in `depths/`, made by a single-image depth network: right up to a scale and a shift of its own. They join the training at `--depth-weight` (0.5 unless given; 0 leaves them out). The trainer renders each splat's depth beside its colour and is charged for one minus the correlation between that render and the view's map, over the pixels that have both; a correlation needs no scale or shift fitted. The maps go through the lens with the photos, taking the nearest value so an edge stays an edge and a hole a hole, and are kept at their own resolution: 268 of them took 0.19 GiB on the GPU.
 
-The loss is not in the published perf-gs. `perf-gs-depth.patch`, which comes with vperf-gs, adds it to commit `87f287f` (see [Where it looks for things](#where-it-looks-for-things)); vperf-gs looks for `src/trainer/data/depth.py` in the checkout, and without it trains as before and says in one line that the maps were not used. The same line appears with `--undistort colmap`, since COLMAP's undistorter does not remap the maps. What the maps bought is in [Benchmarks](#benchmarks).
+The loss is not in the published perf-gs. `perf-gs-depth.patch`, which comes with vperf-gs, adds it to commit `87f287f`: the trainer vperf-gs sets up has it, a checkout of your own needs it applied (see [Where it looks for things](#where-it-looks-for-things)). vperf-gs looks for `src/trainer/data/depth.py` in the checkout, and without it trains as before and says in one line that the maps were not used. The same line appears with `--undistort colmap`, since COLMAP's undistorter does not remap the maps. What the maps bought is in [Benchmarks](#benchmarks).
 
 ## Output
 
@@ -102,7 +117,7 @@ An output folder that already holds a splat is never overwritten. One left by a 
 
 ```jsonc
 {
-  "tool": "vperf-gs", "version": "0.2.0",
+  "tool": "vperf-gs", "version": "0.3.0",
   "dataset": "...", "kind": "dvlt",           // dvlt | spirula | colmap
   "model_dir": "...", "format": "text", "image_dir": "...",
   "views": 56, "images_found": 56, "cameras": 56,
@@ -208,15 +223,17 @@ To run them: `bench/sweep.py` trains one staged scene (`--keep-stage`) at severa
 
 ## Where it looks for things
 
-In this order: a path you gave (flag, then environment variable), beside `vperf-gs`, a sibling source checkout, then `PATH`. A path you gave that does not exist is an error; it is never quietly replaced.
+In this order: a path you gave (flag, then environment variable), beside `vperf-gs`, a sibling source checkout, `PATH`, then what vperf-gs set up itself in `runtime/` beside the executable or in `.cache/v-tools` in the user's folder. Only when none of these works does it download. A path you gave that does not exist is an error; it is never quietly replaced.
 
 | Thing | Flag | Environment | Otherwise |
 |---|---|---|---|
 | perf-gs source | `--engine` | `VPERFGS_ENGINE` | `engine/` or `perf-gs/` beside the executable or up to four folders above it |
 | Python | `--python` | `VPERFGS_PYTHON` | `.venv` in the perf-gs checkout, `python/` beside the executable, `PATH` |
-| COLMAP | `--colmap` | `VPERFGS_COLMAP` | `PATH`. Only needed for a fisheye or another lens model OpenCV does not share |
+| COLMAP | `--colmap` | `VPERFGS_COLMAP` | `PATH`, then its own. Only needed for a fisheye or another lens model OpenCV does not share |
 
-Setting up the trainer once:
+What it sets up is perf-gs at commit `87f287f` with the patch below applied, Python 3.11 and the packages in `src/requirements.txt`, and Microsoft's C++ runtime, which SlangPy and COLMAP want and a clean Windows lacks; COLMAP is 4.2.1 without CUDA. Nothing in it depends on where it is, so the folder can be moved or copied.
+
+To set the trainer up by hand, which is the only way on Linux and macOS:
 
 ```
 git clone https://github.com/electronicarts/perf-gs
@@ -251,13 +268,14 @@ The rules in [What it decides](#what-it-decides) rest on two to four datasets ea
 
 What it does not do:
 
-- **It is a driver, not a port.** The trainer is Python and Slang running on Vulkan or Direct3D 12 through SlangPy, and it has to be installed (above). There is no first-run fetch yet. A build with no Python would mean carrying about 1,200 lines of orchestration into Rust and keeping the Slang shaders; that is a decision of its own.
+- **It is a driver, not a port.** The trainer is Python and Slang running on Vulkan or Direct3D 12 through SlangPy, which is why a first run downloads a Python (above). A build with no Python would mean carrying about 1,200 lines of orchestration into Rust and keeping the Slang shaders; that is a decision of its own.
 - **Camera poses are used as given.** The trainer has no pose or lens refinement, so a splat is only as sharp as its poses. Images stored at a different rotation from their poses are not detected either: see [Benchmarks](#benchmarks).
 - **Depth maps need the patched trainer, and normal maps are not used at all.** The depth loss took away a quarter to a half of the floating splats, not the nine tenths that separate this trainer from Spirula Studio on a walked scene. Spirula Studio also fits a correction to each map as it trains, which is not done here.
 - **Masks are not used.** A Spirula dataset's `masks/` is reported and left out; the trainer only knows an image's own alpha channel.
 - **Spherical cameras are refused**, and a fisheye loses its outer field of view when undistorted. Spirula Studio trains both as they are.
 - **Linux and macOS are untested.** It builds from the same source and the trainer supports both.
-- The `ultrafast` preset fetches a blue-noise table from GitHub on first use, into `.stbn/` in the output folder.
+- The `ultrafast` preset makes the trainer fetch a blue-noise table from GitHub on first use, into `.stbn/` in the perf-gs folder. It is NVIDIA's, for non-commercial use.
+- **The self-made set-up has not been run on a second machine.** It was tested from an empty folder with an empty user profile and only Windows' own folders on `PATH`, on the machine above.
 
 To do:
 
@@ -265,7 +283,6 @@ To do:
 - Warn when a dataset's images do not match its poses, by comparing the colours of its 3D points with the pixels they project to.
 - Check the rules on more datasets and at larger training sizes.
 - Turn on the trainer's per-image exposure model (`-- --ppisp`) when a set's exposure varies: on the walk-along set it added about 0.35 dB once each render's colour was matched to its photo.
-- Fetch and set up the trainer on first run.
 
 ## Build
 
@@ -276,4 +293,4 @@ cargo test
 
 ## Licences
 
-vperf-gs is Apache-2.0. perf-gs is Electronic Arts', under the BSD 3-Clause licence, and is run as a separate program, not included here. `patches/perf-gs-depth.patch` is a change to perf-gs and carries lines of it for context: it is under perf-gs's licence, not Apache-2.0. COLMAP is BSD-licensed and likewise separate.
+vperf-gs is Apache-2.0. perf-gs is Electronic Arts', under the BSD 3-Clause licence, and is run as a separate program, not included here. What a first run downloads comes from its publishers under their own terms, which are printed with each file: plyfile and parts of COLMAP are under the GPL. `patches/perf-gs-depth.patch` is a change to perf-gs and carries lines of it for context: it is under perf-gs's licence, not Apache-2.0. COLMAP is BSD-licensed and likewise separate.

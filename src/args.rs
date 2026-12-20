@@ -44,6 +44,13 @@ OPTIONS
       --engine <dir>      perf-gs source checkout        (env VPERFGS_ENGINE)
       --python <path>     python the trainer runs in     (env VPERFGS_PYTHON)
       --colmap <path>     colmap, to undistort lenses    (env VPERFGS_COLMAP)
+      --fetch             make runtime/ beside vperf-gs complete now, and exit: the trainer,
+                          a Python for it and COLMAP, even where this machine has them
+                          elsewhere; copy both to take them to one with no network.
+                          With -p ultrafast its noise table too; with --plan only list
+                          the files and where each is published.
+                          Without --fetch a run downloads what it needs and does not find
+      --no-fetch          never download anything, use what is there (env V_NO_FETCH=1)
   -h, --help              this text
   -V, --version           version
   --                      everything after this goes to the trainer as it is
@@ -84,6 +91,8 @@ pub struct Cli {
     pub engine: Option<String>,
     pub python: Option<String>,
     pub colmap: Option<String>,
+    pub fetch: bool,
+    pub no_fetch: bool,
     pub help: bool,
     pub version: bool,
     pub extra: Vec<String>,
@@ -158,6 +167,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             "--keep-stage" => c.keep_stage = true,
             "-y" | "--yes" => c.yes = true,
             "--plan" => c.plan = true,
+            "--fetch" => c.fetch = true,
+            "--no-fetch" => c.no_fetch = true,
             "-h" | "--help" | "/?" => c.help = true,
             "-V" | "--version" => c.version = true,
             f if f.starts_with('-') && f.len() > 1 => return Err(format!("unknown option: {f}  (vperf-gs --help lists them)")),

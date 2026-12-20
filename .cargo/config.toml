@@ -1,0 +1,4 @@
+# The C runtime goes into the executable: a clean Windows has no VCRUNTIME140.dll.
+# A RUSTFLAGS environment variable replaces this, it does not add to it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
